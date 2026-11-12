@@ -1,0 +1,3 @@
+[submodule "vendor/applemusic-like-lyrics"]
+	path = vendor/applemusic-like-lyrics
+	url = https://github.com/cwuom/applemusic-like-lyrics.git

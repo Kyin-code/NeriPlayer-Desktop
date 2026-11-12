@@ -1,0 +1,47 @@
+{
+  "identifier": "default",
+  "description": "NeriPlayer default capabilities",
+  "windows": ["main"],
+  "permissions": [
+    "core:default",
+    {
+      "identifier": "opener:allow-open-url",
+      "allow": [
+        { "url": "https://github.com/*" },
+        { "url": "https://ffmpeg.org/*" },
+        { "url": "https://music.163.com/*" },
+        { "url": "https://www.bilibili.com/*" },
+        { "url": "https://space.bilibili.com/*" },
+        { "url": "https://music.youtube.com/*" }
+      ]
+    },
+    "store:default",
+    "dialog:default",
+    "log:default",
+    "core:window:default",
+    "core:window:allow-show",
+    "core:window:allow-minimize",
+    "core:window:allow-unminimize",
+    "core:window:allow-set-focus",
+    "core:window:allow-maximize",
+    "core:window:allow-unmaximize",
+    "core:window:allow-toggle-maximize",
+    "core:window:allow-close",
+    "core:window:allow-destroy",
+    "core:window:allow-start-dragging",
+    "core:window:allow-is-maximized",
+    "core:window:allow-set-min-size",
+    "core:window:allow-set-size",
+    "core:window:allow-set-position",
+    "core:webview:default",
+    "core:webview:allow-set-webview-zoom",
+    "core:webview:allow-set-webview-background-color",
+    "core:window:allow-set-background-color",
+    "global-shortcut:allow-register",
+    "global-shortcut:allow-unregister",
+    "global-shortcut:allow-unregister-all",
+    "global-shortcut:allow-is-registered",
+    "clipboard-manager:allow-read-text",
+    "clipboard-manager:allow-write-text"
+  ]
+}

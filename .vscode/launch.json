@@ -1,0 +1,33 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Tauri Dev (F5)",
+      "type": "node",
+      "request": "launch",
+      "runtimeExecutable": "pnpm",
+      "runtimeArgs": ["tauri", "dev"],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "skipFiles": ["<node_internals>/**"]
+    },
+    {
+      "name": "Tauri Dev (Debug Rust)",
+      "type": "lldb",
+      "request": "launch",
+      "cargo": {
+        "args": ["build", "--manifest-path=src-tauri/Cargo.toml", "--no-default-features"]
+      },
+      "preLaunchTask": "vite-dev",
+      "windows": {
+        "env": { "PATH": "${env:USERPROFILE}\\.cargo\\bin;${env:PATH}" }
+      },
+      "osx": {
+        "env": { "PATH": "${env:HOME}/.cargo/bin:${env:PATH}" }
+      },
+      "linux": {
+        "env": { "PATH": "${env:HOME}/.cargo/bin:${env:PATH}" }
+      }
+    }
+  ]
+}

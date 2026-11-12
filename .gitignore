@@ -1,0 +1,54 @@
+# Dependencies
+node_modules/
+package-lock.json
+
+# Build output
+dist/
+
+# Tauri build output
+src-tauri/target/
+src-tauri/target-*/
+src-tauri/gen/
+
+# IDE personal state is ignored inside .idea/.gitignore
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Environment
+.env
+.env.*
+!.env.example
+
+# Logs
+*.log
+npm-debug.log*
+pnpm-debug.log*
+
+# Cache
+.cache/
+.turbo/
+
+# Local agent/tooling state
+.omc/
+.spec-workflow/
+src-tauri/.omc/
+src-tauri/src/.omc/
+AGENTS.md
+CLAUDE.md
+docs-private/
+
+# agent 生成的临时文档统一放在 docs/tmp，不纳入版本控制
+/docs/tmp/
+/docs/superpowers/
+/.superpowers/
+
+# TypeScript incremental build info
+*.tsbuildinfo
+
+# Test build Direction
+/build/

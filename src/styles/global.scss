@@ -1,0 +1,571 @@
+/* Material You 动态主题系统 */
+:root {
+  --md-seed: 103, 80, 164;
+  --md-primary: rgb(208, 188, 255);
+  --md-on-primary: rgb(56, 30, 114);
+  --md-primary-container: rgb(79, 55, 139);
+  --md-on-primary-container: rgb(234, 221, 255);
+  --md-secondary: rgb(204, 194, 220);
+  --md-on-secondary: rgb(51, 45, 65);
+  --md-secondary-container: rgb(74, 68, 88);
+  --md-on-secondary-container: rgb(232, 222, 248);
+  --md-tertiary: rgb(239, 184, 200);
+  --md-on-tertiary: rgb(73, 37, 50);
+  --md-tertiary-container: rgb(99, 59, 72);
+  --md-on-tertiary-container: rgb(255, 217, 227);
+  --md-surface: rgb(20, 18, 24);
+  --md-on-surface: rgb(230, 225, 229);
+  --md-surface-dim: rgb(20, 18, 24);
+  --md-surface-bright: rgb(59, 56, 62);
+  --md-surface-variant: rgb(73, 69, 79);
+  --md-on-surface-variant: rgb(202, 196, 208);
+  --md-surface-container-lowest: rgb(15, 13, 19);
+  --md-surface-container-low: rgb(29, 27, 32);
+  --md-surface-container: rgb(33, 31, 38);
+  --md-surface-container-high: rgb(43, 41, 48);
+  --md-surface-container-highest: rgb(54, 52, 59);
+  --md-outline: rgb(147, 143, 153);
+  --md-outline-variant: rgb(73, 69, 79);
+  --md-error: rgb(242, 184, 181);
+  --md-on-error: rgb(96, 20, 16);
+  --md-error-container: rgb(140, 29, 24);
+  --md-on-error-container: rgb(249, 222, 220);
+  --md-background: rgb(20, 18, 24);
+  --md-inverse-surface: rgb(230, 225, 229);
+  --md-inverse-on-surface: rgb(49, 47, 51);
+  --md-inverse-primary: rgb(103, 80, 164);
+
+  --radius-xs: 4px;
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+  --radius-xl: 28px;
+  --radius-full: 9999px;
+
+  --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --ease-decelerate: cubic-bezier(0, 0, 0, 1);
+  --ease-accelerate: cubic-bezier(0.3, 0, 1, 1);
+  --ease-emphasized: cubic-bezier(0.2, 0, 0, 1);
+  --ease-emphasized-decel: cubic-bezier(0.05, 0.7, 0.1, 1);
+  --ease-emphasized-accel: cubic-bezier(0.3, 0, 0.8, 0.15);
+
+  --duration-short: 150ms;
+  --duration-medium: 300ms;
+  --duration-long: 500ms;
+  --duration-extra-long: 700ms;
+
+  /* 迷你播放器高度：MiniPlayer 与内容区 padding 共用，改动只需一处 */
+  --mini-player-height: 76px;
+
+  /* 顶栏高度：TitleBar / 内容区 / NowPlaying 顶部安全区共用
+     Windows/Linux 默认 36px；macOS 由 .platform-mac 提升为 52px（IDEA 风格） */
+  --titlebar-height: 36px;
+
+  --font-family-default: 'MiSans', 'Inter', -apple-system, BlinkMacSystemFont,
+    'Segoe UI Variable', 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB',
+    'Microsoft YaHei UI', 'Noto Sans CJK SC', 'Noto Sans', system-ui, sans-serif;
+  --font-family: var(--font-family-default);
+  --lyric-font-family: var(--font-family-default);
+  /* 艺术字体（SIL OFL，随包本地加载）：只覆盖拉丁字符，中文自动回落到 MiSans */
+  --font-display: 'Fraunces Variable', var(--font-family);
+  --font-mono: 'Geist Mono Variable', 'Cascadia Mono', Consolas, var(--font-family);
+  --font-hand: 'Caveat Variable', var(--font-family);
+}
+
+/* macOS：更高的标题栏承载垂直居中的红绿灯（trafficLightPosition 20/20） */
+html.platform-mac {
+  --titlebar-height: max(52px, calc(52px / var(--app-ui-scale, 1)));
+}
+
+/* 原生全屏时红绿灯随系统栏隐藏，内容无需继续预留较高的安全区 */
+html.platform-mac.window-fullscreen {
+  --titlebar-height: 36px;
+}
+
+*, *::before, *::after {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+}
+
+html, body, #app {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  font-family: var(--font-family);
+  background: var(--md-background);
+  color: var(--md-on-surface);
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+  -webkit-user-select: none;
+  line-height: 1.4;
+}
+
+img,
+svg {
+  -webkit-user-drag: none;
+}
+
+input,
+textarea,
+select,
+[contenteditable="true"] {
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+/* Material Symbols */
+.material-symbols-rounded {
+  font-family: 'Material Symbols Rounded';
+  font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 24;
+  font-feature-settings: 'liga';
+  font-size: 24px;
+  line-height: 1;
+  vertical-align: middle;
+  font-display: block;
+  -webkit-font-smoothing: antialiased;
+}
+.material-symbols-rounded.filled {
+  font-variation-settings: 'FILL' 1, 'wght' 400, 'GRAD' 0, 'opsz' 24;
+}
+
+/* 滚动条 */
+::-webkit-scrollbar { width: 6px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb {
+  background: var(--md-outline-variant);
+  border-radius: var(--radius-full);
+}
+::-webkit-scrollbar-thumb:hover { background: var(--md-outline); }
+
+/* 路由页面过渡：M3 Emphasized */
+.fade-enter-active {
+  transition: opacity var(--duration-medium) var(--ease-decelerate),
+              transform var(--duration-medium) var(--ease-decelerate);
+}
+.fade-leave-active {
+  transition: opacity 100ms var(--ease-accelerate),
+              transform 100ms var(--ease-accelerate);
+}
+.fade-enter-from { opacity: 0; transform: translateY(8px) scale(0.98); }
+.fade-leave-to { opacity: 0; transform: scale(0.99); }
+
+/* NowPlaying 覆盖层过渡：仅向上位移，禁止缩放 */
+.slide-up-enter-active {
+  transition: transform 460ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.slide-up-leave-active {
+  transition: transform 400ms var(--ease-emphasized-accel);
+}
+.slide-up-enter-from { transform: translateY(100%); }
+/* NVIDIA + WebKitGTK：整页 opacity/transform 会提升为合成层并触发重绘闪烁，
+   切页改为瞬时切换；其他平台保留 M3 过渡。 */
+/* NVIDIA + WebKitGTK: a full-page opacity/transform promotes the page to a
+   compositor layer and flickers on repaint, so switch pages instantly; other
+   platforms keep the M3 transition. */
+html.nvidia-compat .fade-enter-active,
+html.nvidia-compat .fade-leave-active {
+  transition: none;
+}
+html.nvidia-compat .fade-enter-from,
+html.nvidia-compat .fade-leave-to {
+  opacity: 1;
+  transform: none;
+}
+
+/* NVIDIA + WebKitGTK：播放页整页滑入/滑出同样是大图层重绘，改为瞬时切换。 */
+/* NVIDIA + WebKitGTK: the full-screen now-playing slide is another large-layer
+   repaint, so switch instantly. */
+html.nvidia-compat .slide-up-enter-active,
+html.nvidia-compat .slide-up-leave-active {
+  transition: none;
+}
+html.nvidia-compat .slide-up-enter-from,
+html.nvidia-compat .slide-up-leave-to {
+  transform: none;
+}
+
+/* 压暗遮罩也是一层全屏 opacity 动画，NVIDIA 下同样改为瞬时切换。 */
+/* The dimming scrim is another full-screen opacity animation; make it instant too. */
+html.nvidia-compat .np-underlay-scrim {
+  transition: none;
+}
+
+html.nvidia-compat .np-background-enter-active {
+  transition: none;
+}
+html.nvidia-compat .np-background-enter-from {
+  opacity: 0.8;
+}
+.slide-up-leave-to { transform: translateY(100%); }
+.slide-up-enter-to,
+.slide-up-leave-from { transform: translateY(0); }
+
+/* 按钮重置 */
+button {
+  font-family: inherit;
+  border: none;
+  background: none;
+  cursor: pointer;
+  color: inherit;
+  outline: none;
+  /* 兜底圆角：任何按钮在 hover/active 上色时都不会出现直角色块，
+     组件自己声明 border-radius 时会自然覆盖这里 */
+  border-radius: var(--radius-sm, 8px);
+}
+button:focus-visible {
+  outline: 2px solid var(--md-primary);
+  outline-offset: 2px;
+  /* 描边跟随元素自身圆角，避免圆角按钮套一个直角焦点框 */
+  border-radius: inherit;
+}
+
+a { color: inherit; text-decoration: none; }
+
+/* 键盘导航可见焦点环兜底：:where() 归零优先级，组件自有 focus 样式可直接覆盖 */
+:where(:focus-visible) {
+  outline: 2px solid var(--md-primary);
+  outline-offset: 2px;
+}
+
+/* 输入类控件已有自己的 focus 边框高亮，避免双重描边 */
+:where(input, textarea, select):focus-visible {
+  outline: none;
+}
+
+/* 数值编辑保留键盘步进，隐藏系统自带的微调按钮 */
+input[type='number'] {
+  appearance: textfield;
+  &::-webkit-inner-spin-button,
+  &::-webkit-outer-spin-button { appearance: none; margin: 0; }
+}
+
+/* 颜色输入沿用系统选色功能，页面色块使用主题圆角 */
+input[type='color'] {
+  appearance: none;
+  padding: 0;
+  border: 1px solid var(--md-outline-variant);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  overflow: hidden;
+  cursor: pointer;
+  &::-webkit-color-swatch-wrapper { padding: 0; }
+  &::-webkit-color-swatch { border: 0; border-radius: inherit; }
+  &::-moz-color-swatch { border: 0; border-radius: inherit; }
+  &:focus-visible { outline: 2px solid var(--md-primary); outline-offset: 2px; }
+}
+
+/* 普通复选框共用主题外观，已自绘的开关保留各自的隐藏输入 */
+input[type='checkbox']:not(:where(.m3-switch input, .audiofx-toggle input, .debug-switch input)) {
+  appearance: none;
+  -webkit-appearance: none;
+  display: inline-grid;
+  place-content: center;
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+  margin: 0;
+  padding: 0;
+  border: 2px solid var(--md-on-surface-variant);
+  border-radius: var(--radius-xs);
+  background: transparent;
+  cursor: pointer;
+  vertical-align: middle;
+  transition: background var(--duration-short) var(--ease-standard),
+              border-color var(--duration-short) var(--ease-standard);
+
+  &::before {
+    content: '';
+    width: 12px;
+    height: 12px;
+    background: var(--md-on-primary);
+    clip-path: polygon(4% 46%, 18% 32%, 40% 54%, 83% 11%, 97% 25%, 40% 82%);
+    transform: scale(0);
+    transition: transform var(--duration-short) var(--ease-standard);
+  }
+
+  &:hover:not(:disabled) { border-color: var(--md-primary); }
+
+  &:checked,
+  &:indeterminate {
+    border-color: var(--md-primary);
+    background: var(--md-primary);
+    &::before { transform: scale(1); }
+  }
+
+  &:indeterminate::before {
+    clip-path: inset(42% 8%);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--md-primary);
+    outline-offset: 3px;
+  }
+
+  &:disabled { opacity: 0.38; cursor: default; }
+
+  @media (prefers-reduced-motion: reduce) {
+    &, &::before { transition: none; }
+  }
+
+  @media (forced-colors: active) {
+    border-color: CanvasText;
+    &:checked, &:indeterminate {
+      border-color: Highlight;
+      background: Highlight;
+      &::before { background: HighlightText; }
+    }
+    &:focus-visible { outline-color: Highlight; }
+  }
+}
+
+/* 自定义背景图：#app 内的 surface 系变量换成半透明，背景图从页面、侧栏和卡片下透出来。
+   实色先在 html 上取下（主题色以行内样式写在 html 上），teleport 到 body 的弹窗、菜单不受影响 */
+html.has-custom-bg {
+  --bg-solid-container-lowest: var(--md-surface-container-lowest);
+  --bg-solid-container-low: var(--md-surface-container-low);
+  --bg-solid-container: var(--md-surface-container);
+  --bg-solid-container-high: var(--md-surface-container-high);
+  --bg-solid-container-highest: var(--md-surface-container-highest);
+}
+
+html.has-custom-bg #app {
+  --md-background: transparent;
+  --md-surface: transparent;
+  --md-surface-dim: transparent;
+  --md-surface-container-lowest: color-mix(in srgb, var(--bg-solid-container-lowest) 36%, transparent);
+  --md-surface-container-low: color-mix(in srgb, var(--bg-solid-container-low) 46%, transparent);
+  --md-surface-container: color-mix(in srgb, var(--bg-solid-container) 54%, transparent);
+  --md-surface-container-high: color-mix(in srgb, var(--bg-solid-container-high) 62%, transparent);
+  --md-surface-container-highest: color-mix(in srgb, var(--bg-solid-container-highest) 70%, transparent);
+}
+
+/* 侧栏和底部播放器共用背景图，避免额外底色形成亮块 */
+html.has-custom-bg .app-side-nav,
+html.has-custom-bg .mini-player {
+  background: transparent;
+  border-right-color: transparent;
+}
+
+html.has-custom-bg .mini-player {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+/* 进阶高级模糊（Android enhanced_advanced_blur）：透出背景的卡片和输入框加实时玻璃模糊，文字压在图上也清楚 */
+html.has-custom-bg.enhanced-blur #app :is(
+  .setting-card, .settings-nav-group, .home-search, .search-bar, .search-box
+) {
+  -webkit-backdrop-filter: blur(var(--glass-blur, 36px)) saturate(1.4);
+  backdrop-filter: blur(var(--glass-blur, 36px)) saturate(1.4);
+}
+
+/* 浅色主题变量（中性灰白底，色彩由 themeColor.ts 动态注入） */
+.light-theme {
+  --md-primary: rgb(101, 78, 163);
+  --md-on-primary: rgb(255, 255, 255);
+  --md-primary-container: rgb(233, 221, 255);
+  --md-on-primary-container: rgb(34, 0, 94);
+  --md-secondary: rgb(96, 90, 113);
+  --md-on-secondary: rgb(255, 255, 255);
+  --md-secondary-container: rgb(231, 222, 248);
+  --md-on-secondary-container: rgb(30, 25, 43);
+  --md-tertiary: rgb(124, 82, 96);
+  --md-on-tertiary: rgb(255, 255, 255);
+  --md-tertiary-container: rgb(255, 217, 227);
+  --md-on-tertiary-container: rgb(49, 17, 29);
+  --md-surface: rgb(252, 248, 253);
+  --md-on-surface: rgb(28, 27, 31);
+  --md-surface-dim: rgb(221, 217, 224);
+  --md-surface-bright: rgb(252, 248, 253);
+  --md-surface-variant: rgb(231, 225, 235);
+  --md-on-surface-variant: rgb(73, 69, 79);
+  --md-surface-container-lowest: rgb(255, 255, 255);
+  --md-surface-container-low: rgb(247, 243, 248);
+  --md-surface-container: rgb(241, 237, 243);
+  --md-surface-container-high: rgb(235, 231, 238);
+  --md-surface-container-highest: rgb(230, 226, 232);
+  --md-outline: rgb(121, 116, 126);
+  --md-outline-variant: rgb(202, 196, 207);
+  --md-error: rgb(179, 38, 30);
+  --md-on-error: rgb(255, 255, 255);
+  --md-error-container: rgb(249, 222, 220);
+  --md-on-error-container: rgb(65, 14, 11);
+  --md-background: rgb(252, 248, 253);
+  --md-inverse-surface: rgb(49, 48, 51);
+  --md-inverse-on-surface: rgb(244, 239, 244);
+  --md-inverse-primary: rgb(208, 188, 255);
+}
+
+/* View Transition 圆形扩散动画 */
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+
+::view-transition-old(root) {
+  z-index: 1;
+}
+
+::view-transition-new(root) {
+  z-index: 9999;
+  /* CSS 变量驱动圆形遮罩，确保圆外仍显示旧视图 */
+  clip-path: circle(var(--theme-ripple-r, 0px) at var(--theme-ripple-x, 50%) var(--theme-ripple-y, 50%));
+  transition: clip-path 500ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+/* 扩散过程中禁用 color/background 过渡，但保留深浅色拇指滑动 */
+html.theme-ripple-active,
+html.theme-ripple-active *:not(.pill-thumb):not(.dark-mode-pills):not(.pill) {
+  transition: none !important;
+}
+
+html.theme-ripple-active .pill-thumb {
+  transition: transform 650ms cubic-bezier(0.2, 0, 0, 1) !important;
+}
+
+html.theme-ripple-active .pill {
+  transition: color 650ms cubic-bezier(0.2, 0, 0, 1) !important;
+}
+
+html.theme-ripple-active::view-transition-new(root) {
+  transition: clip-path 500ms cubic-bezier(0.2, 0, 0, 1) !important;
+}
+
+/* 全局降级动效
+   仅 3/29 个含动画的样式文件单独处理过 prefers-reduced-motion，
+   逐个补容易漏；这里做统一兜底，组件里的针对性规则仍然可以更精细。
+   保留极短时长而非 0s，避免依赖 transitionend/animationend 的逻辑收不到事件。 */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  ::view-transition-old(root),
+  ::view-transition-new(root) {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+
+/* 主题切换平滑过渡（非 ripple 路径）
+   CSS 变量本身无法 transition，改为让消费变量的属性过渡：
+   theme.ts / themeColor.ts 在改 --md-* 变量或深浅色类之前给 html 加
+   .theme-switching，350ms 后移除（JS 侧共享计时器防连点叠加）。
+   取舍：!important 会在 350ms 窗口内覆盖元素既有的 transition 声明，
+   属性列表只含颜色类属性、不含 transform/opacity——已在跑的位移/淡入
+   动画（CSS animation、View Transition）不受影响；窗口内新触发的
+   transform/opacity transition 会瞬时完成，主题切换瞬间几乎不会与
+   路由/列表动画并发，可接受。
+   :not(.theme-ripple-active) 保证与 ripple 的 transition:none 互斥，
+   圆形扩散期间圆外区域不会提前变色。 */
+@media (prefers-reduced-motion: no-preference) {
+  html.theme-switching:not(.theme-ripple-active),
+  html.theme-switching:not(.theme-ripple-active) *,
+  html.theme-switching:not(.theme-ripple-active) *::before,
+  html.theme-switching:not(.theme-ripple-active) *::after {
+    transition: background-color .3s ease, color .3s ease,
+                border-color .3s ease, fill .3s ease, stroke .3s ease,
+                box-shadow .3s ease !important;
+  }
+}
+
+/* ===== 定位到当前播放：目标行高亮脉冲（useLocateCurrentTrack 添加/移除类） ===== */
+@keyframes np-locate-pulse {
+  0%, 100% { background-color: transparent; }
+  35% { background-color: color-mix(in srgb, var(--md-primary) 10%, transparent); }
+}
+
+.np-locate-pulse {
+  animation: np-locate-pulse 600ms var(--ease-standard) 1;
+}
+
+/* ===== M3 Switch：设置页与弹窗共用，结构为 .m3-switch > input + .track > .thumb ===== */
+.m3-switch {
+  position: relative;
+  display: inline-flex;
+  flex-shrink: 0;
+  cursor: pointer;
+
+  // 视觉隐藏但保留键盘焦点与读屏语义
+  input {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    opacity: 0;
+    cursor: inherit;
+  }
+
+  .track {
+    display: flex;
+    align-items: center;
+    width: 52px;
+    height: 32px;
+    border-radius: 16px;
+    background: var(--md-surface-container-highest);
+    border: 2px solid var(--md-outline);
+    position: relative;
+    pointer-events: none;
+    transition: background var(--duration-medium) var(--ease-standard),
+                border-color var(--duration-medium) var(--ease-standard);
+  }
+
+  .thumb {
+    position: absolute;
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    background: var(--md-outline);
+    top: 50%;
+    left: 6px;
+    transform: translateY(-50%);
+    transition: left var(--duration-medium) var(--ease-standard),
+                width var(--duration-medium) var(--ease-standard),
+                height var(--duration-medium) var(--ease-standard),
+                background var(--duration-medium) var(--ease-standard);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--md-on-primary);
+    font-size: 0;
+
+    .material-symbols-rounded { font-size: 14px; }
+  }
+
+  input:checked + .track {
+    background: var(--md-primary);
+    border-color: var(--md-primary);
+
+    // 选中态滑块为 on-primary，图标需用 on-primary-container 才可见
+    .thumb {
+      left: 22px;
+      width: 24px;
+      height: 24px;
+      background: var(--md-on-primary);
+      color: var(--md-on-primary-container);
+      font-size: 14px;
+    }
+  }
+
+  input:focus-visible + .track {
+    outline: 2px solid var(--md-primary);
+    outline-offset: 2px;
+  }
+
+  &:has(input:disabled) {
+    cursor: default;
+    opacity: 0.38;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .np-locate-pulse { animation: none; }
+}
