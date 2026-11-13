@@ -647,7 +647,7 @@ onMounted(() => {
           </button>
         </div>
         <div class="link-examples">
-          <div v-for="example in ['netease', 'bilibili', 'youtube']" :key="example" class="link-example">
+          <div v-for="example in ['netease', 'bilibili', 'youtube', 'qq']" :key="example" class="link-example">
             <span class="tab-icon" :style="{ maskImage: `url(/icons/ic_${example}.svg)` }"></span>
             <div>
               <strong>{{ t(`settings.${example}_account`) }}</strong>

@@ -2079,7 +2079,7 @@ pub async fn import_config(
     if let Some(imported_auth) = imported.auth {
         use crate::auth::coordination::AuthPlatform;
         let mut auth_operations = state.auth_operations.lock();
-        for (platform, replace) in [AuthPlatform::Netease, AuthPlatform::Bilibili, AuthPlatform::Youtube]
+        for (platform, replace) in [AuthPlatform::Netease, AuthPlatform::Bilibili, AuthPlatform::Youtube, AuthPlatform::Qq]
             .into_iter()
             .zip(imported_auth.replace)
         {
@@ -2089,7 +2089,7 @@ pub async fn import_config(
         }
         let mut auth = state.auth.lock();
         let previous_auth = auth.clone();
-        for (platform, replace) in ["netease", "bilibili", "youtube"]
+        for (platform, replace) in ["netease", "bilibili", "youtube", "qq"]
             .into_iter()
             .zip(imported_auth.replace)
         {
@@ -2105,7 +2105,8 @@ pub async fn import_config(
             let cookies = match platform {
                 "netease" => imported_auth.state.netease.as_ref().map(|auth| &auth.cookies),
                 "bilibili" => imported_auth.state.bilibili.as_ref().map(|auth| &auth.cookies),
-                _ => imported_auth.state.youtube.as_ref().map(|auth| &auth.cookies),
+                "youtube" => imported_auth.state.youtube.as_ref().map(|auth| &auth.cookies),
+                _ => imported_auth.state.qq.as_ref().map(|auth| &auth.cookies),
             };
             if let Some(cookies) = cookies {
                 crate::auth::cookies::inject_cookies(&state.cookie_jar, cookies);

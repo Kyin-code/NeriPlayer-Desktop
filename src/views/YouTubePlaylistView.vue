@@ -198,6 +198,7 @@ const trackMenu = ref<{ show: boolean; x: number; y: number; track: TrackInfo | 
 const showAddToPlaylist = ref(false)
 const addToPlaylistTarget = ref<TrackInfo | null>(null)
 const addToPlaylistTargets = ref<TrackInfo[]>([])
+const savePlaylistMode = ref(false)
 
 function openTrackMenu(e: MouseEvent, track: TrackInfo) {
   if (selectionMode.value) {
@@ -225,6 +226,7 @@ function closeTrackMenu() {
 
 function openAddToPlaylist(track: TrackInfo) {
   closeTrackMenu()
+  savePlaylistMode.value = false
   addToPlaylistTarget.value = track
   addToPlaylistTargets.value = []
   showAddToPlaylist.value = true
@@ -234,8 +236,17 @@ function openBatchAddToPlaylist() {
   if (selectedTracks.value.length === 0) return
   const targets = [...selectedTracks.value]
   leaveSelectionMode()
+  savePlaylistMode.value = false
   addToPlaylistTarget.value = null
   addToPlaylistTargets.value = targets
+  showAddToPlaylist.value = true
+}
+
+function savePlaylistLocally() {
+  if (tracks.value.length === 0) return
+  savePlaylistMode.value = true
+  addToPlaylistTarget.value = null
+  addToPlaylistTargets.value = [...tracks.value]
   showAddToPlaylist.value = true
 }
 
@@ -385,6 +396,9 @@ onMounted(() => {
             <button class="hero-icon-btn" :title="t('common.multi_select')" @click="enterSelectionMode()">
               <span class="material-symbols-rounded">checklist</span>
             </button>
+            <button class="hero-icon-btn" :title="t('player.save_playlist_locally')" @click="savePlaylistLocally">
+              <span class="material-symbols-rounded">library_add</span>
+            </button>
           </div>
         </div>
       </div>
@@ -460,7 +474,13 @@ onMounted(() => {
       @click="handleTrackMenuClick"
     />
 
-    <AddToPlaylistDialog v-model:open="showAddToPlaylist" :track="addToPlaylistTarget" :tracks="addToPlaylistTargets" />
+    <AddToPlaylistDialog
+      v-model:open="showAddToPlaylist"
+      :track="addToPlaylistTarget"
+      :tracks="addToPlaylistTargets"
+      :suggested-name="playlistName"
+      :initial-create="savePlaylistMode"
+    />
   </div>
 </template>
 

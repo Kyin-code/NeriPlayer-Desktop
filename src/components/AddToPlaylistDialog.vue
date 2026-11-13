@@ -16,6 +16,8 @@ const props = defineProps<{
   open: boolean
   track?: TrackInfo | null
   tracks?: TrackInfo[]
+  suggestedName?: string
+  initialCreate?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -61,9 +63,10 @@ let loadRequest: Promise<void> | null = null
 // 打开时加载歌单列表
 watch(() => props.open, async (isOpen) => {
   if (isOpen) {
-    showCreateInput.value = false
-    newName.value = ''
+    showCreateInput.value = props.initialCreate === true
+    newName.value = showCreateInput.value ? (props.suggestedName?.trim() || '') : ''
     void loadPlaylists()
+    if (showCreateInput.value) nextTick(() => createInputRef.value?.focus())
   }
 })
 

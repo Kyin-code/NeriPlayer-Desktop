@@ -60,6 +60,9 @@ const QQ_COOKIE_DOMAINS: &[&str] = &[
 const QQ_COOKIE_KEYS: &[&str] = &[
     "uin",
     "qqmusic_uin",
+    "euin",
+    "encryptUin",
+    "encrypt_uin",
     "qm_keyst",
     "qqmusic_key",
     "psrf_qqrefresh_token",

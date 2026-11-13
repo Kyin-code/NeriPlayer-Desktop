@@ -1168,10 +1168,12 @@ pub async fn login_qq(app: AppHandle, state: State<'_, AppState>) -> AppResult<A
         uin: Some(uin),
         nickname: None,
         avatar_url: None,
+        encrypt_uin: None,
     };
     if let Ok(profile) = qq_validate_saved_login(&state, &auth).await {
         auth.nickname = profile.nickname;
         auth.avatar_url = profile.avatar_url;
+        auth.encrypt_uin = profile.encrypt_uin;
     }
     let jar = isolated_cookie_jar(&auth.cookies);
     commit_login(&app, &state, operation, AuthState { qq: Some(auth), ..AuthState::default() }, &jar)
@@ -1291,11 +1293,13 @@ pub async fn login_with_cookies(
                 uin: Some(uin),
                 nickname: None,
                 avatar_url: None,
+                encrypt_uin: None,
             };
             match qq_validate_saved_login(&state, &auth).await {
                 Ok(profile) => {
                     auth.nickname = profile.nickname;
                     auth.avatar_url = profile.avatar_url;
+                    auth.encrypt_uin = profile.encrypt_uin;
                 }
                 Err(error) => {
                     return Err(AppError::Other(format!(
@@ -1515,7 +1519,7 @@ pub async fn maybe_refresh_youtube_session(app: &AppHandle, state: &AppState, fo
 }
 
 fn schedule_missing_account_profiles(app: &AppHandle, state: &AppState) {
-    let (netease, bilibili) = {
+    let (netease, bilibili, qq) = {
         let mut operations = state.auth_operations.lock();
         let auth = state.auth.lock();
         (
@@ -1525,9 +1529,13 @@ fn schedule_missing_account_profiles(app: &AppHandle, state: &AppState) {
             auth.bilibili.as_ref().filter(|auth| auth.has_login() && auth.mid.is_none())
                 .and_then(|auth| operations.claim_profile_refresh(AuthPlatform::Bilibili, std::time::Instant::now())
                     .map(|operation| (operation, AuthState { bilibili: Some(auth.clone()), ..AuthState::default() }))),
+            auth.qq.as_ref().filter(|auth| auth.has_login()
+                && (auth.nickname.is_none() || auth.avatar_url.is_none() || auth.encrypt_uin.is_none()))
+                .and_then(|auth| operations.claim_profile_refresh(AuthPlatform::Qq, std::time::Instant::now())
+                    .map(|operation| (operation, AuthState { qq: Some(auth.clone()), ..AuthState::default() }))),
         )
     };
-    for (operation, previous) in [netease, bilibili].into_iter().flatten() {
+    for (operation, previous) in [netease, bilibili, qq].into_iter().flatten() {
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
             let state = app.state::<AppState>();
@@ -1541,6 +1549,7 @@ fn schedule_missing_account_profiles(app: &AppHandle, state: &AppState) {
 }
 
 async fn refresh_missing_account_profile(app: &AppHandle, state: &AppState, operation: AuthOperation, previous: AuthState) -> AppResult<()> {
+    let mut qq_identity = None;
     let (id, nickname, avatar_url) = match operation.platform {
         AuthPlatform::Netease => {
             let previous = previous.netease.ok_or_else(|| AppError::Other("Netease session missing".into()))?;
@@ -1560,7 +1569,13 @@ async fn refresh_missing_account_profile(app: &AppHandle, state: &AppState, oper
             let id = bili_verified_nav_mid(&info, &previous.cookies).ok_or_else(|| AppError::Other("Bilibili account identity missing".into()))?;
             (id, info["data"]["uname"].as_str().map(String::from), info["data"]["face"].as_str().map(String::from))
         }
-        AuthPlatform::Youtube | AuthPlatform::Qq => return Ok(()),
+        AuthPlatform::Qq => {
+            let previous = previous.qq.ok_or_else(|| AppError::Other("QQ Music session missing".into()))?;
+            let profile = qq_validate_saved_login(state, &previous).await?;
+            qq_identity = Some((previous.uin.clone(), profile.encrypt_uin));
+            (0, profile.nickname, profile.avatar_url)
+        }
+        AuthPlatform::Youtube => return Ok(()),
     };
     {
         let operations = state.auth_operations.lock();
@@ -1580,7 +1595,15 @@ async fn refresh_missing_account_profile(app: &AppHandle, state: &AppState, oper
                 saved.avatar_url = avatar_url.or_else(|| saved.avatar_url.clone());
             }
             AuthPlatform::Youtube => return Ok(()),
-            AuthPlatform::Qq => return Ok(()),
+            AuthPlatform::Qq => {
+                let Some(saved) = auth.qq.as_mut().filter(|auth| auth.has_login()) else { return Ok(()); };
+                if let Some((uin, encrypt_uin)) = qq_identity {
+                    saved.uin = uin.or_else(|| saved.uin.clone());
+                    saved.encrypt_uin = encrypt_uin.or_else(|| saved.encrypt_uin.clone());
+                }
+                saved.nickname = nickname.or_else(|| saved.nickname.clone());
+                saved.avatar_url = avatar_url.or_else(|| saved.avatar_url.clone());
+            }
         }
         cookies::save_auth(app, &auth);
     }

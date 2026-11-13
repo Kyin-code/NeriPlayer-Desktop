@@ -49,6 +49,7 @@ async function mountWindow() {
       { path: '/recent', name: 'recent', meta: { section: 'library' }, component: () => import('./views/RecentView.vue') },
       { path: '/stats', name: 'playback-stats', meta: { section: 'library' }, component: () => import('./views/PlaybackStatsView.vue') },
       { path: '/playlist/netease/:id', name: 'netease-playlist', meta: { section: 'library' }, component: () => import('./views/NeteasePlaylistView.vue') },
+      { path: '/playlist/qq/:id', name: 'qq-playlist', meta: { section: 'library' }, component: () => import('./views/QqPlaylistView.vue') },
       { path: '/album/netease/:id', name: 'netease-album', meta: { section: 'library' }, component: () => import('./views/NeteasePlaylistView.vue'), props: { isAlbum: true } },
       { path: '/artist/netease/:id', name: 'netease-artist', meta: { section: 'library' }, component: () => import('./views/NeteaseArtistView.vue') },
       { path: '/artist/bilibili/:mid', name: 'bili-artist', meta: { section: 'library' }, component: () => import('./views/BiliArtistView.vue') },

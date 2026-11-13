@@ -33,6 +33,7 @@ export function continuePlaylistRoute(playlist: PlaylistLocation) {
     case 'local': return { name: 'local-playlist', params: { id } }
     case 'netease': return { name: 'netease-playlist', params: { id } }
     case 'neteasealbum': return { name: 'netease-album', params: { id } }
+    case 'qq': return { name: 'qq-playlist', params: { id } }
     case 'bili':
       return biliPlaylistRoute({
         id, kind: playlist.subtype || null, mid: playlist.mid,

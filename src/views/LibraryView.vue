@@ -82,12 +82,13 @@ const tabs = computed<LibraryTab[]>(() => [
   { label: t('library.tab_netease'), brandIcon: '/icons/ic_netease.svg', key: 'netease' },
   { label: t('library.bilibili_favorites'), brandIcon: '/icons/ic_bilibili.svg', key: 'bilibili_favorites' },
   { label: 'YouTube Music', brandIcon: '/icons/ic_youtube.svg', key: 'youtube_playlists' },
+  { label: t('library.tab_qq'), brandIcon: '/icons/ic_qq_music.svg', key: 'qq_playlists' },
 ])
 // 根据路由 query 参数设置初始标签；旧的 netease_albums / netease_playlists 仍可用
 const tabKeyToIndex: Record<string, number> = {
   local: 0, favorites: 1, downloads: 2,
   netease: 3, netease_playlists: 3, netease_albums: 3,
-  bilibili_favorites: 4, youtube_playlists: 5,
+  bilibili_favorites: 4, youtube_playlists: 5, qq_playlists: 6,
 }
 type NeteaseCategory = 'playlists' | 'albums'
 const neteaseCategory = ref<NeteaseCategory>('playlists')
@@ -420,6 +421,9 @@ const filteredBiliPlaylists = computed(() =>
 const filteredYoutubePlaylists = computed(() =>
   youtubePlaylists.value.filter((ypl: any) => matchesQuery(tabQuery.value, ypl.name)),
 )
+const filteredQqPlaylists = computed(() =>
+  qqPlaylists.value.filter((qpl: any) => matchesQuery(tabQuery.value, qpl.name, qpl.creator)),
+)
 // 本地库分类：歌单 / 歌手（对齐 Android LOCAL_CATEGORY_ARTIST）
 type LocalCategory = 'playlists' | 'artists' | 'files'
 const localCategory = ref<LocalCategory>('playlists')
@@ -619,6 +623,20 @@ const neteasePlaylists = computed(() => recommend.userPlaylists['netease'] || []
 const biliPlaylists = computed(() => recommend.userPlaylists['bilibili'] || [])
 // YouTube Music 资料库歌单
 const youtubePlaylists = computed(() => recommend.userPlaylists['youtube'] || [])
+// QQ 音乐在线歌单
+const qqPlaylists = computed(() => recommend.userPlaylists['qq'] || [])
+function openQqPlaylist(playlist: any) {
+  const dirId = Number(playlist.dirId) || 0
+  const detailId = Number(playlist.detailId) || 0
+  return router.push({
+    name: 'qq-playlist',
+    params: { id: String(playlist.id) },
+    query: {
+      ...(dirId ? { dirId: String(dirId) } : {}),
+      ...(detailId || detailId === 0 ? { detailId: String(detailId) } : {}),
+    },
+  })
+}
 
 // 收藏歌单（从同步数据中获取）
 const favoritePlaylists = ref<FavoritePlaylist[]>([])
@@ -708,10 +726,10 @@ onMounted(loadFavorites)
 /// 表现就是「明明登录了，云端歌单一直空着」。
 /// 这里改成对（登录态 × 当前 tab）响应式求值，任一变化都会补拉。
 /// 有缓存时先显示缓存，本次启动第一次打开时在后台刷新；同一平台的请求由 store 合并。
-type CloudPlatform = 'netease' | 'bilibili' | 'youtube'
+type CloudPlatform = 'netease' | 'bilibili' | 'youtube' | 'qq'
 
 function isCloudPlatform(platform: string): platform is CloudPlatform {
-  return platform === 'netease' || platform === 'bilibili' || platform === 'youtube'
+  return platform === 'netease' || platform === 'bilibili' || platform === 'youtube' || platform === 'qq'
 }
 
 function ensurePlatformData(platform: string, force = false) {
@@ -731,6 +749,9 @@ function syncActiveTabData(force = false) {
       break
     case 5:
       ensurePlatformData('youtube', force)
+      break
+    case 6:
+      ensurePlatformData('qq', force)
       break
     default:
       break
@@ -770,6 +791,7 @@ watch(
     auth.netease.loggedIn,
     auth.bilibili.loggedIn,
     auth.youtube.loggedIn,
+    auth.qq.loggedIn,
   ],
   () => syncActiveTabData(),
   { immediate: true },
@@ -1461,6 +1483,72 @@ onUnmounted(() => {
         <p class="empty-desc">{{ t('explore.login_for_playlists') }}</p>
       </div>
     </div>
+
+    <!-- Tab: QQ 音乐歌单 -->
+    <div v-else-if="activeTab === 6" key="tab-qq" class="playlist-list">
+      <template v-if="qqPlaylists.length > 0 && cloudSignedIn('qq')">
+        <div class="platform-summary qq">
+          <span class="platform-icon-mask" style="mask-image: url('/icons/ic_qq_music.svg')"></span>
+          <div>
+            <div class="platform-title">{{ t('library.tab_qq') }}</div>
+            <div class="platform-desc">{{ t('library.playlist_count', { count: qqPlaylists.length }) }}</div>
+          </div>
+          <CloudListState
+            class="platform-sync"
+            variant="banner"
+            :status="recommend.userPlaylistsStatus.qq"
+            @retry="recommend.fetchUserPlaylists('qq')"
+          />
+        </div>
+        <TransitionGroup tag="div" name="lib-list" class="lib-list">
+          <div
+            v-for="qpl in filteredQqPlaylists"
+            :key="'qq-' + qpl.id"
+            class="playlist-item"
+            @click="openQqPlaylist(qpl)"
+            @contextmenu="collectionMenuRef?.open($event, { route: { name: 'qq-playlist', params: { id: String(qpl.id) }, query: { ...(qpl.dirId ? { dirId: String(qpl.dirId) } : {}), ...(qpl.detailId != null ? { detailId: String(qpl.detailId) } : {}) } }, webUrl: qpl.detailId ? collectionWebUrl('qq', 'playlist', qpl.detailId) : undefined })"
+          >
+            <div class="pl-icon qq" :class="{ 'has-cover': qpl.coverUrl && !isLibraryCoverFailed('qq-playlist', qpl.id, qpl.coverUrl) }">
+              <img
+                v-if="qpl.coverUrl && !isLibraryCoverFailed('qq-playlist', qpl.id, qpl.coverUrl)"
+                :src="toDisplayableLibraryCoverUrl(qpl.coverUrl)"
+                referrerpolicy="no-referrer"
+                loading="lazy"
+                class="pl-cover-img"
+                @error="markLibraryCoverFailed('qq-playlist', qpl.id, qpl.coverUrl)"
+              />
+              <span v-else class="material-symbols-rounded filled" style="font-size: 22px">queue_music</span>
+            </div>
+            <div class="pl-info">
+              <div class="pl-name">{{ qpl.name }}</div>
+              <div class="pl-count">{{ qpl.creator ? `${qpl.creator} · ` : '' }}{{ t('library.track_count', { count: qpl.trackCount || 0 }) }}</div>
+            </div>
+            <span class="material-symbols-rounded" style="font-size: 18px; opacity: 0.3">chevron_right</span>
+          </div>
+        </TransitionGroup>
+        <div v-if="filteredQqPlaylists.length === 0" class="empty-tab">
+          <div class="empty-circle"><span class="material-symbols-rounded" style="font-size: 40px">search_off</span></div>
+          <p class="empty-title">{{ t('player.no_results') }}</p>
+        </div>
+      </template>
+      <CloudListState
+        v-else-if="cloudSignedIn('qq')"
+        variant="placeholder"
+        :status="cloudPlaylistStatus('qq')"
+        @retry="recommend.fetchUserPlaylists('qq')"
+      >
+        <template #icon>
+          <div class="empty-circle platform-empty qq"><span class="platform-icon-mask" style="mask-image: url('/icons/ic_qq_music.svg')"></span></div>
+        </template>
+        <p class="empty-title">{{ t('library.tab_qq') }}</p>
+        <p class="empty-desc">{{ t('explore.no_playlists') }}</p>
+      </CloudListState>
+      <div v-else class="empty-tab">
+        <div class="empty-circle platform-empty qq"><span class="platform-icon-mask" style="mask-image: url('/icons/ic_qq_music.svg')"></span></div>
+        <p class="empty-title">{{ t('library.tab_qq') }}</p>
+        <p class="empty-desc">{{ t('explore.login_for_playlists') }}</p>
+      </div>
+    </div>
     </Transition>
 
     <!-- 创建播放列表对话框 -->
@@ -1569,9 +1657,14 @@ onUnmounted(() => {
   display: flex;
   gap: 8px;
   margin-bottom: 20px;
+  overflow-x: auto;
+  scrollbar-width: none;
+
+  &::-webkit-scrollbar { display: none; }
 }
 
 .tab-chip {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -2019,6 +2112,12 @@ onUnmounted(() => {
   overflow: hidden;
 }
 
+.pl-icon.qq {
+  background: #31c27c20;
+  overflow: hidden;
+  color: #31c27c;
+}
+
 
 .platform-summary {
   display: flex;
@@ -2033,6 +2132,7 @@ onUnmounted(() => {
     var(--md-surface-container);
 
   &.bilibili { --platform-color: #00a1d6; }
+  &.qq { --platform-color: #31c27c; }
   &.youtube { --platform-color: #ff0033; }
 }
 
@@ -2080,6 +2180,7 @@ onUnmounted(() => {
   opacity: 0.85;
 
   &.bilibili { --platform-color: #00a1d6; }
+  &.qq { --platform-color: #31c27c; }
   &.youtube { --platform-color: #ff0033; }
 
   .platform-icon-mask {

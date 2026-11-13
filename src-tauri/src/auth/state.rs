@@ -49,6 +49,9 @@ pub struct QqAuth {
     pub uin: Option<String>,
     pub nickname: Option<String>,
     pub avatar_url: Option<String>,
+    /// QQ 音乐部分账号接口使用加密后的 UIN；旧凭据没有该字段时按需补齐。
+    #[serde(default)]
+    pub encrypt_uin: Option<String>,
 }
 
 /// 持久化的单条 Cookie
@@ -109,6 +112,10 @@ pub fn qq_login_identity(cookies: &[CookieEntry]) -> Option<(&str, &str)> {
     let uin = qq_cookie_value(cookies, &["uin", "qqmusic_uin", "loginUin", "p_uin"])?;
     let key = qq_cookie_value(cookies, &["qm_keyst", "qqmusic_key"])?;
     Some((uin, key))
+}
+
+pub fn qq_encrypt_uin_cookie(cookies: &[CookieEntry]) -> Option<&str> {
+    qq_cookie_value(cookies, &["encryptUin", "encrypt_uin", "euin"])
 }
 
 pub(crate) fn youtube_sapisid(cookies: &[CookieEntry]) -> Option<&str> {
@@ -240,6 +247,18 @@ mod tests {
         ];
         assert_eq!(super::qq_login_identity(&cookies), Some(("12345", "W_X_key")));
         assert_eq!(super::qq_login_identity(&cookies[..1]), None);
+    }
+
+    #[test]
+    fn qq_encrypted_uin_reads_euin_alias() {
+        for name in ["encryptUin", "encrypt_uin", "euin"] {
+            let cookies = [CookieEntry {
+                name: name.into(),
+                value: "encrypted-uin".into(),
+                domain: ".qq.com".into(),
+            }];
+            assert_eq!(super::qq_encrypt_uin_cookie(&cookies), Some("encrypted-uin"), "{name}");
+        }
     }
 
     #[test]

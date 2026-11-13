@@ -231,7 +231,7 @@ pub async fn get_qq_song_url(
         format: result.format,
         expected_content_length: None,
         is_preview: false,
-        unavailable_reason: None,
+        unavailable_reason: if result.requires_login { Some(NeteasePlaybackUnavailableReason::RequiresLogin) } else { None },
         level: None,
         expected_content_md5: None,
         duration_ms: None,

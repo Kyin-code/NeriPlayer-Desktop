@@ -15,6 +15,10 @@ export interface PlaylistInfo {
   trackCount: number
   description?: string
   creator?: string
+  /** QQ 音乐歌单详情接口使用的目录 id */
+  dirId?: number
+  /** QQ 音乐 CgiGetDiss 的 disstid；内置歌单为 0 */
+  detailId?: number
 }
 
 export interface HomeFeedShelf {
@@ -374,6 +378,17 @@ export const useRecommendStore = defineStore('recommend', () => {
       } else if (platform === 'youtube') {
         // YouTube browse 响应需要解析 sectionListRenderer
         playlists = parseYouTubeLibraryPlaylistsShared(data)
+      } else if (platform === 'qq') {
+        const list = data?.playlists || []
+        playlists = list.map((p: any) => ({
+          id: String(p.id),
+          name: p.name || '',
+          coverUrl: p.coverUrl || '',
+          trackCount: p.trackCount || 0,
+          creator: p.creator || '',
+          dirId: Number(p.dirId) || 0,
+          detailId: Number(p.detailId) || 0,
+        }))
       }
       return playlists
     } finally {

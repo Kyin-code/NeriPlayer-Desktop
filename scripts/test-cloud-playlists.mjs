@@ -187,6 +187,20 @@ try {
     assert.equal(current.requests.length, 2, '换号后专辑重新拉')
   })
 
+  await regression('every cloud playlist page can save the whole list into a local playlist', async () => {
+    for (const file of ['QqPlaylistView', 'NeteasePlaylistView', 'BiliPlaylistView', 'YouTubePlaylistView']) {
+      const source = await readFile(new URL(`../src/views/${file}.vue`, import.meta.url), 'utf8')
+      assert.match(source, /function savePlaylistLocally\(\)/)
+      assert.match(source, /@click="savePlaylistLocally"/)
+      assert.match(source, /:suggested-name="(?:playlistName|folderName)"/)
+      assert.match(source, /:initial-create="savePlaylistMode"/)
+    }
+    const dialog = await readFile(new URL('../src/components/AddToPlaylistDialog.vue', import.meta.url), 'utf8')
+    assert.match(dialog, /suggestedName\?: string/)
+    assert.match(dialog, /initialCreate\?: boolean/)
+    assert.match(dialog, /newName\.value = showCreateInput\.value \? \(props\.suggestedName\?\.trim\(\) \|\| ''\) : ''/)
+  })
+
   console.log(`Cloud playlist regressions: ${cases} passed`)
 } finally {
   if (originalStorage) Object.defineProperty(globalThis, 'localStorage', originalStorage)
