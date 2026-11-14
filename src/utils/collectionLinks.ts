@@ -7,7 +7,7 @@ export interface CollectionMenuTarget {
   webUrl?: string
 }
 
-export type CollectionPlatform = 'netease' | 'bilibili' | 'youtube'
+export type CollectionPlatform = 'netease' | 'qq' | 'bilibili' | 'youtube'
 export type CollectionKind = 'playlist' | 'album' | 'artist'
 
 export function collectionWebUrl(platform: CollectionPlatform, kind: CollectionKind, rawId: string | number): string {
@@ -16,6 +16,9 @@ export function collectionWebUrl(platform: CollectionPlatform, kind: CollectionK
   switch (platform) {
     case 'netease':
       return `https://music.163.com/${kind === 'artist' ? 'artist' : kind}?id=${id}`
+    case 'qq':
+      if (kind === 'playlist') return `https://y.qq.com/n/ryqq/playlist/${id}`
+      return ''
     case 'bilibili':
       return kind === 'artist'
         ? `https://space.bilibili.com/${id}`

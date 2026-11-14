@@ -50,6 +50,27 @@ const YOUTUBE_COOKIE_DOMAINS: &[&str] = &[
     "accounts.google.com",
     "www.google.com",
 ];
+const QQ_COOKIE_DOMAINS: &[&str] = &[
+    "y.qq.com",
+    "c.y.qq.com",
+    "u.y.qq.com",
+    "music.qq.com",
+    "qq.com",
+];
+const QQ_COOKIE_KEYS: &[&str] = &[
+    "uin",
+    "qqmusic_uin",
+    "euin",
+    "encryptUin",
+    "encrypt_uin",
+    "qm_keyst",
+    "qqmusic_key",
+    "psrf_qqrefresh_token",
+    "psrf_qqaccess_token",
+    "psrf_musickey_createtime",
+    "tmeLoginType",
+    "login_type",
+];
 
 // 轮换会话令牌（与 api::youtube::session::ROTATING_SESSION_COOKIE_KEYS 一致）:
 // 一旦本地已有值就不从共享 Jar 收编轮换值, 把轮换主导权让给主力设备,
@@ -147,7 +168,10 @@ fn clear_legacy_auth(app: &AppHandle) {
 }
 
 fn has_any_auth(auth: &AuthState) -> bool {
-    auth.netease.is_some() || auth.bilibili.is_some() || auth.youtube.is_some()
+    auth.netease.is_some()
+        || auth.bilibili.is_some()
+        || auth.youtube.is_some()
+        || auth.qq.is_some()
 }
 
 /// 将所有已登录平台的 Cookie 注入 Jar
@@ -160,6 +184,9 @@ pub fn inject_all(jar: &Arc<Jar>, auth: &AuthState) {
     }
     if let Some(ref youtube) = auth.youtube {
         inject_cookies(jar, &youtube.cookies);
+    }
+    if let Some(ref qq) = auth.qq {
+        inject_cookies(jar, &qq.cookies);
     }
 }
 
@@ -231,6 +258,15 @@ pub fn sync_auth_from_jar(jar: &Arc<Jar>, auth: &mut AuthState) -> bool {
             &mut cache,
         );
     }
+    if let Some(qq) = auth.qq.as_mut() {
+        changed |= refresh_platform_auth_entries(
+            jar,
+            &mut qq.cookies,
+            "qq",
+            QQ_COOKIE_DOMAINS,
+            &mut cache,
+        );
+    }
     changed
 }
 
@@ -296,6 +332,7 @@ pub fn cookie_name_allowed(name: &str, platform: &str) -> bool {
         "netease" => NETEASE_COOKIE_KEYS.iter().any(|key| key.eq_ignore_ascii_case(name)),
         "bilibili" => BILIBILI_COOKIE_KEYS.iter().any(|key| key.eq_ignore_ascii_case(name)),
         "youtube" => crate::api::youtube::session::cookie_key_allowed(name),
+        "qq" => QQ_COOKIE_KEYS.iter().any(|key| key.eq_ignore_ascii_case(name)),
         _ => false,
     }
 }
@@ -305,6 +342,7 @@ fn canonical_cookie_name<'a>(name: &'a str, platform: &str) -> &'a str {
         "netease" => NETEASE_COOKIE_KEYS.iter().copied().find(|key| key.eq_ignore_ascii_case(name)),
         "bilibili" => BILIBILI_COOKIE_KEYS.iter().copied().find(|key| key.eq_ignore_ascii_case(name)),
         "youtube" => crate::api::youtube::session::canonical_cookie_key(name),
+        "qq" => QQ_COOKIE_KEYS.iter().copied().find(|key| key.eq_ignore_ascii_case(name)),
         _ => None,
     };
     canonical.unwrap_or(name)
@@ -347,6 +385,7 @@ pub fn expire_platform_cookies(jar: &Arc<Jar>, auth: &AuthState, platform: &str)
         "netease" => auth.netease.as_ref().map(|a| &a.cookies),
         "bilibili" => auth.bilibili.as_ref().map(|a| &a.cookies),
         "youtube" => auth.youtube.as_ref().map(|a| &a.cookies),
+        "qq" => auth.qq.as_ref().map(|a| &a.cookies),
         _ => None,
     };
 
@@ -360,6 +399,7 @@ pub fn expire_platform_cookies(jar: &Arc<Jar>, auth: &AuthState, platform: &str)
         "netease" => (NETEASE_COOKIE_DOMAINS, &["163.com"]),
         "bilibili" => (BILIBILI_COOKIE_DOMAINS, &["bilibili.com"]),
         "youtube" => (YOUTUBE_COOKIE_DOMAINS, &["youtube.com", "google.com"]),
+        "qq" => (QQ_COOKIE_DOMAINS, &["qq.com"]),
         _ => return,
     };
     let mut discovered = Vec::new();
@@ -405,6 +445,7 @@ pub fn parse_raw_cookie_text(raw: &str, platform: &str) -> Vec<CookieEntry> {
         "netease" => "music.163.com",
         "bilibili" => ".bilibili.com",
         "youtube" => ".youtube.com",
+        "qq" => ".qq.com",
         _ => return Vec::new(),
     };
 

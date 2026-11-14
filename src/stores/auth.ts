@@ -24,13 +24,14 @@ export interface AuthStatusResponse {
   netease: PlatformAuth & { platform: string }
   bilibili: PlatformAuth & { platform: string }
   youtube: PlatformAuth & { platform: string }
+  qq: PlatformAuth & { platform: string }
 }
 
 const emptyAuth = (): PlatformAuth => ({ loggedIn: false, nickname: null, avatarUrl: null })
-type AuthPlatform = 'netease' | 'bilibili' | 'youtube'
+type AuthPlatform = 'netease' | 'bilibili' | 'youtube' | 'qq'
 
 function isAuthPlatform(platform: string): platform is AuthPlatform {
-  return platform === 'netease' || platform === 'bilibili' || platform === 'youtube'
+  return platform === 'netease' || platform === 'bilibili' || platform === 'youtube' || platform === 'qq'
 }
 
 function sameAuth(a: PlatformAuth, b: PlatformAuth): boolean {
@@ -50,6 +51,7 @@ export const useAuthStore = defineStore('auth', () => {
   const netease = ref<PlatformAuth>(emptyAuth())
   const bilibili = ref<PlatformAuth>(emptyAuth())
   const youtube = ref<PlatformAuth>(emptyAuth())
+  const qq = ref<PlatformAuth>(emptyAuth())
 
   // 正在登录的平台（用于 loading 状态）
   const loggingIn = ref<string | null>(null)
@@ -57,7 +59,7 @@ export const useAuthStore = defineStore('auth', () => {
   const statusChecked = ref(false)
   const youtubeProfileRefreshAttempted = ref(false)
   const youtubeProfileRefreshing = ref(false)
-  const authRevisions: Record<AuthPlatform, number> = { netease: 0, bilibili: 0, youtube: 0 }
+  const authRevisions: Record<AuthPlatform, number> = { netease: 0, bilibili: 0, youtube: 0, qq: 0 }
   let loginSequence = 0
   let statusSequence = 0
   let profileListener: Promise<void> | null = null
@@ -88,7 +90,7 @@ export const useAuthStore = defineStore('auth', () => {
   })
 
   const isAnyLoggedIn = computed(() =>
-    netease.value.loggedIn || bilibili.value.loggedIn || youtube.value.loggedIn
+    netease.value.loggedIn || bilibili.value.loggedIn || youtube.value.loggedIn || qq.value.loggedIn
   )
 
   /** 启动时检查所有平台登录状态 */
@@ -108,7 +110,7 @@ export const useAuthStore = defineStore('auth', () => {
       const status = await invoke<any>('check_auth_status')
       if (request !== statusSequence || disposed) return
       // 账号没变就保留原对象：页面按对象身份判断换号，设置页、同步后的例行检查不能让首页整页重载
-      for (const [platform, target, raw] of [['netease', netease, status.netease], ['bilibili', bilibili, status.bilibili], ['youtube', youtube, status.youtube]] as const) {
+      for (const [platform, target, raw] of [['netease', netease, status.netease], ['bilibili', bilibili, status.bilibili], ['youtube', youtube, status.youtube], ['qq', qq, status.qq]] as const) {
         if (revisions[platform] !== authRevisions[platform]) continue
         const next = mapAuth(raw)
         if (!sameAuth(target.value, next)) target.value = next
@@ -163,6 +165,7 @@ export const useAuthStore = defineStore('auth', () => {
       netease: t('settings.netease_account'),
       bilibili: t('settings.bilibili_account'),
       youtube: t('settings.youtube_account'),
+      qq: t('settings.qq_account'),
     }
     return map[key] ?? key
   }
@@ -235,6 +238,11 @@ export const useAuthStore = defineStore('auth', () => {
     await doLogin('youtube', 'login_youtube', youtube)
   }
 
+  /** QQ 音乐网页登录 */
+  async function loginQq() {
+    await doLogin('qq', 'login_qq', qq)
+  }
+
   /** 登出指定平台 */
   async function logout(platform: string) {
     if (!isAuthPlatform(platform)) return
@@ -252,6 +260,7 @@ export const useAuthStore = defineStore('auth', () => {
         case 'netease': netease.value = emptyAuth(); break
         case 'bilibili': bilibili.value = emptyAuth(); break
         case 'youtube': youtube.value = emptyAuth(); break
+        case 'qq': qq.value = emptyAuth(); break
       }
       notifyAuthChanged(platform)
       toast.success(t('settings.logout_success', { platform: platformLabel(platform) }))
@@ -264,7 +273,10 @@ export const useAuthStore = defineStore('auth', () => {
   async function loginWithCookies(platform: string, rawCookies: string): Promise<boolean> {
     if (!isAuthPlatform(platform)) return false
     const toast = useToastStore()
-    const target = platform === 'netease' ? netease : platform === 'bilibili' ? bilibili : youtube
+    const target = platform === 'netease' ? netease
+      : platform === 'bilibili' ? bilibili
+      : platform === 'youtube' ? youtube
+      : qq
     const revision = ++authRevisions[platform]
     const request = ++loginSequence
     loggingIn.value = platform
@@ -295,7 +307,7 @@ export const useAuthStore = defineStore('auth', () => {
   }
 
   return {
-    netease, bilibili, youtube, loggingIn, statusChecked, isAnyLoggedIn,
-    checkStatus, refreshYoutubeProfile, loginNetease, loginBilibili, loginYoutube, loginWithCookies, notifyAuthChanged, logout,
+    netease, bilibili, youtube, qq, loggingIn, statusChecked, isAnyLoggedIn,
+    checkStatus, refreshYoutubeProfile, loginNetease, loginBilibili, loginYoutube, loginQq, loginWithCookies, notifyAuthChanged, logout,
   }
 })

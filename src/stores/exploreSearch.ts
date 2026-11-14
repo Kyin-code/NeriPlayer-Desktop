@@ -5,7 +5,7 @@ import { createLogger } from '@/utils/logger'
 
 const log = createLogger('explore-search')
 
-export type ExplorePlatform = 'netease' | 'bilibili' | 'youtube' | 'link'
+export type ExplorePlatform = 'netease' | 'bilibili' | 'youtube' | 'qq' | 'link'
 export type ExploreKind = 'songs' | 'playlists' | 'artists' | 'videos' | 'creators'
 
 /// 对齐 Android：网易云可搜歌曲/歌单/歌手，YouTube Music 可搜歌曲/视频/创作者，B 站只有视频
@@ -13,6 +13,7 @@ export const EXPLORE_KINDS: Record<Exclude<ExplorePlatform, 'link'>, ExploreKind
   netease: ['songs', 'playlists', 'artists'],
   youtube: ['songs', 'videos', 'creators'],
   bilibili: ['videos'],
+  qq: ['songs'],
 }
 
 export interface ExploreSong {

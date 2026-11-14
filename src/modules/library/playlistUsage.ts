@@ -7,7 +7,7 @@ const log = createLogger('playlist-usage')
 type Id = string | number | null | undefined
 
 export interface PlaylistOpen {
-  source: 'local' | 'localArtist' | 'netease' | 'neteaseAlbum' | 'youtubeMusic' | 'bili'
+  source: 'local' | 'localArtist' | 'netease' | 'neteaseAlbum' | 'qq' | 'youtubeMusic' | 'bili'
   /** 本地歌单、网易歌单/专辑、B 站收藏夹/合集的 id；YouTube Music 与本地歌手不用传 */
   id?: Id
   name: string

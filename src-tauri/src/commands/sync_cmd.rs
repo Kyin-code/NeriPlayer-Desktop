@@ -644,12 +644,13 @@ fn map_android_auth(config: &AndroidConfigFile) -> Option<ImportedAuth> {
                     && auth.origin.is_empty()
                     && auth.user_agent.is_empty())
         }),
+        false,
     ];
     if !replace.iter().any(|replace| *replace) {
         None
     } else {
         Some(ImportedAuth {
-            state: AuthState { netease, bilibili, youtube },
+            state: AuthState { netease, bilibili, youtube, qq: None },
             replace,
         })
     }
@@ -737,7 +738,7 @@ struct ImportedConfig {
 
 struct ImportedAuth {
     state: AuthState,
-    replace: [bool; 3],
+    replace: [bool; 4],
 }
 
 fn merge_imported_auth(previous: &AuthState, imported: ImportedAuth) -> AuthState {
@@ -757,6 +758,11 @@ fn merge_imported_auth(previous: &AuthState, imported: ImportedAuth) -> AuthStat
         } else {
             previous.youtube.clone()
         },
+        qq: if imported.replace[3] {
+            imported.state.qq
+        } else {
+            previous.qq.clone()
+        },
     }
 }
 
@@ -774,7 +780,7 @@ fn parse_pc_config(root: Value) -> AppResult<ImportedConfig> {
         settings: payload.settings,
         listen_together: payload.listen_together,
         language: payload.language,
-        auth: payload.auth.map(|state| ImportedAuth { state, replace: [true; 3] }),
+        auth: payload.auth.map(|state| ImportedAuth { state, replace: [true; 4] }),
         github_sync: payload.github_sync,
         webdav_sync: payload.webdav_sync,
         sync_preferences: payload.sync_preferences,
@@ -2073,7 +2079,7 @@ pub async fn import_config(
     if let Some(imported_auth) = imported.auth {
         use crate::auth::coordination::AuthPlatform;
         let mut auth_operations = state.auth_operations.lock();
-        for (platform, replace) in [AuthPlatform::Netease, AuthPlatform::Bilibili, AuthPlatform::Youtube]
+        for (platform, replace) in [AuthPlatform::Netease, AuthPlatform::Bilibili, AuthPlatform::Youtube, AuthPlatform::Qq]
             .into_iter()
             .zip(imported_auth.replace)
         {
@@ -2083,7 +2089,7 @@ pub async fn import_config(
         }
         let mut auth = state.auth.lock();
         let previous_auth = auth.clone();
-        for (platform, replace) in ["netease", "bilibili", "youtube"]
+        for (platform, replace) in ["netease", "bilibili", "youtube", "qq"]
             .into_iter()
             .zip(imported_auth.replace)
         {
@@ -2099,7 +2105,8 @@ pub async fn import_config(
             let cookies = match platform {
                 "netease" => imported_auth.state.netease.as_ref().map(|auth| &auth.cookies),
                 "bilibili" => imported_auth.state.bilibili.as_ref().map(|auth| &auth.cookies),
-                _ => imported_auth.state.youtube.as_ref().map(|auth| &auth.cookies),
+                "youtube" => imported_auth.state.youtube.as_ref().map(|auth| &auth.cookies),
+                _ => imported_auth.state.qq.as_ref().map(|auth| &auth.cookies),
             };
             if let Some(cookies) = cookies {
                 crate::auth::cookies::inject_cookies(&state.cookie_jar, cookies);
@@ -2963,7 +2970,7 @@ mod tests {
         assert_eq!(lt.user_uuid, "abc");
 
         let mapped = map_android_auth(&config).unwrap();
-        assert_eq!(mapped.replace, [true; 3]);
+        assert_eq!(mapped.replace, [true, true, true, false]);
         let auth = mapped.state;
         assert!(auth.netease.is_some());
         assert!(auth.bilibili.is_none());
@@ -2999,13 +3006,15 @@ mod tests {
             }),
             bilibili: Some(BiliAuth { cookies: vec![cookie("old")], mid: None, nickname: None, avatar_url: None }),
             youtube: None,
+            qq: None,
         };
         let imported = AuthState {
             netease: None,
             bilibili: Some(BiliAuth { cookies: vec![cookie("new")], mid: None, nickname: None, avatar_url: None }),
             youtube: None,
+            qq: None,
         };
-        let merged = merge_imported_auth(&previous, super::ImportedAuth { state: imported, replace: [false, true, false] });
+        let merged = merge_imported_auth(&previous, super::ImportedAuth { state: imported, replace: [false, true, false, false] });
         // 备份里没有的平台保留原登录，有的平台用备份覆盖
         assert_eq!(merged.netease.unwrap().user_id, Some(1));
         assert_eq!(merged.bilibili.unwrap().cookies[0].value, "new");
@@ -3025,7 +3034,7 @@ mod tests {
                     (section): empty,
                 })).unwrap();
                 let imported = super::map_android_auth(&config).unwrap();
-                let mut expected = [false; 3];
+                let mut expected = [false; 4];
                 expected[replaced] = true;
                 assert_eq!(imported.replace, expected);
                 let merged = super::merge_imported_auth(&previous, imported);
@@ -3064,7 +3073,7 @@ mod tests {
                 ..Default::default()
             };
             let imported = super::map_android_auth(&config).unwrap();
-            assert_eq!(imported.replace, [true; 3]);
+            assert_eq!(imported.replace, [true, true, true, false]);
             assert!(imported.state.netease.unwrap().has_login(), "{netease}");
             assert!(imported.state.bilibili.unwrap().has_login(), "{bilibili}");
             assert!(imported.state.youtube.unwrap().has_login(), "{youtube}");
@@ -3108,7 +3117,7 @@ mod tests {
                     ..Default::default()
                 };
                 let imported = super::map_android_auth(&config).unwrap();
-                assert_eq!(imported.replace, [true, false, false], "{name}, header: {header}");
+                assert_eq!(imported.replace, [true, false, false, false], "{name}, header: {header}");
                 assert!(imported.state.youtube.is_none());
                 let merged = super::merge_imported_auth(&previous, imported);
                 let youtube = merged.youtube.unwrap();
@@ -3122,7 +3131,7 @@ mod tests {
             ..Default::default()
         };
         let imported = super::map_android_auth(&config).unwrap();
-        assert_eq!(imported.replace, [false, false, true]);
+        assert_eq!(imported.replace, [false, false, true, false]);
         assert!(super::merge_imported_auth(&previous, imported).youtube.is_none());
     }
 
@@ -3134,7 +3143,7 @@ mod tests {
             "youTubeAuth": {"cookies": {}, "cookieHeader": "SAPISID=synthetic; unknown_secret=ignore"},
         })).unwrap();
         let imported = super::map_android_auth(&config).unwrap();
-        assert_eq!(imported.replace, [true; 3]);
+        assert_eq!(imported.replace, [true, true, true, false]);
         for cookies in [
             &imported.state.netease.unwrap().cookies,
             &imported.state.bilibili.unwrap().cookies,
@@ -3188,7 +3197,7 @@ mod tests {
         }
         let config: super::AndroidConfigFile = serde_json::from_value(serde_json::json!({"youTubeAuth": {}})).unwrap();
         let imported = super::map_android_auth(&config).unwrap();
-        assert_eq!(imported.replace, [false, false, true]);
+        assert_eq!(imported.replace, [false, false, true, false]);
         assert!(imported.state.youtube.is_none());
     }
 

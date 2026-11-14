@@ -12,7 +12,7 @@ use crate::webview_args::MainBrowserArgs;
 use crate::auth::cookies;
 use crate::auth::coordination::{AuthOperation, AuthOperations, AuthPlatform};
 use crate::auth::state::{
-    AuthInfo, AuthState, AuthStatusResponse, BiliAuth, CookieEntry, NeteaseAuth, YouTubeAuth,
+    AuthInfo, AuthState, AuthStatusResponse, BiliAuth, CookieEntry, NeteaseAuth, QqAuth, YouTubeAuth,
 };
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
@@ -150,6 +150,10 @@ fn login_sentinel_value(entries: &[CookieEntry], sentinel_cookie: &str) -> Optio
     if sentinel_cookie == "SAPISID" {
         return crate::auth::state::youtube_sapisid(entries).map(String::from);
     }
+    if sentinel_cookie == "__QQ_MUSIC__" {
+        return crate::auth::state::qq_login_identity(entries)
+            .map(|(_, key)| key.to_string());
+    }
     entries
         .iter()
         .find(|entry| entry.name == sentinel_cookie && !entry.value.is_empty())
@@ -234,6 +238,21 @@ fn bilibili_auth_client(state: &AppState, jar: &Arc<reqwest::cookie::Jar>) -> Ap
     ).with_cookie_jar(jar.clone()))
 }
 
+async fn qq_validate_saved_login(
+    state: &AppState,
+    auth: &QqAuth,
+) -> AppResult<crate::api::qq::client::QqAccountProfile> {
+    let jar = isolated_cookie_jar(&auth.cookies);
+    let (http, alternate) = state.auth_http_clients(jar)?;
+    let client = crate::api::qq::client::QqMusicClient::with_transport(
+        crate::api::transport::FallbackHttp::with_fallback(&http, &alternate, "qq-auth"),
+    )
+    .with_auth(Some(auth.clone()));
+    tokio::time::timeout(AUTH_PROFILE_REFRESH_TIMEOUT, client.get_account_profile())
+        .await
+        .map_err(|_| AppError::Other("QQ Music profile request timed out".into()))?
+}
+
 fn commit_login(
     app: &AppHandle,
     state: &AppState,
@@ -265,12 +284,14 @@ fn commit_login_state(
         AuthPlatform::Netease => auth.netease = candidate.netease,
         AuthPlatform::Bilibili => auth.bilibili = candidate.bilibili,
         AuthPlatform::Youtube => auth.youtube = candidate.youtube,
+        AuthPlatform::Qq => auth.qq = candidate.qq,
     }
     let status = auth.to_status_response();
     Ok(match operation.platform {
         AuthPlatform::Netease => status.netease,
         AuthPlatform::Bilibili => status.bilibili,
         AuthPlatform::Youtube => status.youtube,
+        AuthPlatform::Qq => status.qq,
     })
 }
 
@@ -399,6 +420,7 @@ mod tests {
                     "netease": {"cookies": [{"name": "MUSIC_U", "value": "current", "domain": "music.163.com"}]},
                     "bilibili": {"cookies": [{"name": "SESSDATA", "value": "current", "domain": ".bilibili.com"}]},
                     "youtube": {"cookies": [{"name": "SAPISID", "value": "current", "domain": ".youtube.com"}]},
+                    "qq": {"cookies": [{"name": "uin", "value": "1", "domain": ".qq.com"}, {"name": "qm_keyst", "value": "current", "domain": ".qq.com"}]},
                 });
                 let mut auth: super::AuthState = serde_json::from_value(fixture.clone()).unwrap();
                 if logged_out {
@@ -406,6 +428,7 @@ mod tests {
                         AuthPlatform::Netease => auth.netease = None,
                         AuthPlatform::Bilibili => auth.bilibili = None,
                         AuthPlatform::Youtube => auth.youtube = None,
+                        AuthPlatform::Qq => auth.qq = None,
                     }
                 }
                 let shared = super::isolated_cookie_jar(&[]);
@@ -1104,6 +1127,58 @@ pub async fn login_youtube(app: AppHandle, state: State<'_, AppState>) -> AppRes
     commit_login(&app, &state, operation, AuthState { youtube: Some(auth), ..AuthState::default() }, &jar)
 }
 
+/// QQ 音乐网页登录
+#[tauri::command]
+pub async fn login_qq(app: AppHandle, state: State<'_, AppState>) -> AppResult<AuthInfo> {
+    let pending = PendingLogin::new(&app, &state, AuthPlatform::Qq);
+    let operation = pending.operation;
+    let label = login_window_label(operation);
+    let window = WebviewWindowBuilder::new(
+        &app,
+        &label,
+        WebviewUrl::External("https://y.qq.com/".parse().unwrap()),
+    )
+    .title("NeriPlayer - QQ 音乐登录")
+    .inner_size(460.0, 680.0)
+    .center()
+    .main_browser_args(&app)
+    .build()
+    .map_err(|e| AppError::Other(format!("Failed to create login window: {}", e)))?;
+    let close_requested = track_login_window_close(&window);
+    drop(window);
+
+    let cookie_urls = &[
+        "https://y.qq.com",
+        "https://c.y.qq.com",
+        "https://u.y.qq.com",
+        "https://music.qq.com",
+    ];
+    let entries: Vec<CookieEntry> = poll_webview_cookies(
+        &pending, &label, "__QQ_MUSIC__", None, cookie_urls, 300, &close_requested,
+    )
+    .await?
+    .into_iter()
+    .filter(|entry| cookies::cookie_name_allowed(&entry.name, "qq"))
+    .collect();
+    let uin = crate::auth::state::qq_login_identity(&entries)
+        .map(|(uin, _)| uin.to_string())
+        .ok_or_else(|| AppError::Other("QQ 音乐登录未取得 uin / qm_keyst".into()))?;
+    let mut auth = QqAuth {
+        cookies: entries,
+        uin: Some(uin),
+        nickname: None,
+        avatar_url: None,
+        encrypt_uin: None,
+    };
+    if let Ok(profile) = qq_validate_saved_login(&state, &auth).await {
+        auth.nickname = profile.nickname;
+        auth.avatar_url = profile.avatar_url;
+        auth.encrypt_uin = profile.encrypt_uin;
+    }
+    let jar = isolated_cookie_jar(&auth.cookies);
+    commit_login(&app, &state, operation, AuthState { qq: Some(auth), ..AuthState::default() }, &jar)
+}
+
 /// Cookie 粘贴登录（对齐 Android 端）
 #[tauri::command]
 pub async fn login_with_cookies(
@@ -1125,6 +1200,9 @@ pub async fn login_with_cookies(
     if platform == "youtube" {
         filter_youtube_login_cookies(&mut entries);
     }
+    if platform == "qq" {
+        entries.retain(|entry| cookies::cookie_name_allowed(&entry.name, "qq"));
+    }
 
     // 候选凭据只进入隔离 Jar，验证中的响应不能污染当前登录
     match platform.as_str() {
@@ -1134,7 +1212,10 @@ pub async fn login_with_cookies(
         "bilibili" if !entries.iter().any(|c| c.name == "SESSDATA" && !c.value.is_empty()) => {
             return Err(AppError::Other("Missing required cookie: SESSDATA".into()));
         }
-        "netease" | "bilibili" | "youtube" => {}
+        "qq" if crate::auth::state::qq_login_identity(&entries).is_none() => {
+            return Err(AppError::Other("Missing required cookie: uin + qm_keyst/qqmusic_key".into()));
+        }
+        "netease" | "bilibili" | "youtube" | "qq" => {}
         _ => return Err(AppError::Other(format!("Unknown platform: {}", platform))),
     }
 
@@ -1202,6 +1283,31 @@ pub async fn login_with_cookies(
 
             apply_youtube_profile_best_effort(&state, &mut auth).await;
             commit_login(&app, &state, operation, AuthState { youtube: Some(auth), ..AuthState::default() }, &jar)
+        }
+        "qq" => {
+            let uin = crate::auth::state::qq_login_identity(&entries)
+                .map(|(uin, _)| uin.to_string())
+                .ok_or_else(|| AppError::Other("Missing required cookie: uin + music key".into()))?;
+            let mut auth = QqAuth {
+                cookies: entries,
+                uin: Some(uin),
+                nickname: None,
+                avatar_url: None,
+                encrypt_uin: None,
+            };
+            match qq_validate_saved_login(&state, &auth).await {
+                Ok(profile) => {
+                    auth.nickname = profile.nickname;
+                    auth.avatar_url = profile.avatar_url;
+                    auth.encrypt_uin = profile.encrypt_uin;
+                }
+                Err(error) => {
+                    return Err(AppError::Other(format!(
+                        "QQ 音乐 Cookie 验证失败：账号未登录或音乐 key 已失效（{error}）"
+                    )));
+                }
+            }
+            commit_login(&app, &state, operation, AuthState { qq: Some(auth), ..AuthState::default() }, &jar)
         }
         _ => Err(AppError::Other(format!("Unknown platform: {}", platform))),
     };
@@ -1413,7 +1519,7 @@ pub async fn maybe_refresh_youtube_session(app: &AppHandle, state: &AppState, fo
 }
 
 fn schedule_missing_account_profiles(app: &AppHandle, state: &AppState) {
-    let (netease, bilibili) = {
+    let (netease, bilibili, qq) = {
         let mut operations = state.auth_operations.lock();
         let auth = state.auth.lock();
         (
@@ -1423,9 +1529,13 @@ fn schedule_missing_account_profiles(app: &AppHandle, state: &AppState) {
             auth.bilibili.as_ref().filter(|auth| auth.has_login() && auth.mid.is_none())
                 .and_then(|auth| operations.claim_profile_refresh(AuthPlatform::Bilibili, std::time::Instant::now())
                     .map(|operation| (operation, AuthState { bilibili: Some(auth.clone()), ..AuthState::default() }))),
+            auth.qq.as_ref().filter(|auth| auth.has_login()
+                && (auth.nickname.is_none() || auth.avatar_url.is_none() || auth.encrypt_uin.is_none()))
+                .and_then(|auth| operations.claim_profile_refresh(AuthPlatform::Qq, std::time::Instant::now())
+                    .map(|operation| (operation, AuthState { qq: Some(auth.clone()), ..AuthState::default() }))),
         )
     };
-    for (operation, previous) in [netease, bilibili].into_iter().flatten() {
+    for (operation, previous) in [netease, bilibili, qq].into_iter().flatten() {
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
             let state = app.state::<AppState>();
@@ -1439,6 +1549,7 @@ fn schedule_missing_account_profiles(app: &AppHandle, state: &AppState) {
 }
 
 async fn refresh_missing_account_profile(app: &AppHandle, state: &AppState, operation: AuthOperation, previous: AuthState) -> AppResult<()> {
+    let mut qq_identity = None;
     let (id, nickname, avatar_url) = match operation.platform {
         AuthPlatform::Netease => {
             let previous = previous.netease.ok_or_else(|| AppError::Other("Netease session missing".into()))?;
@@ -1457,6 +1568,12 @@ async fn refresh_missing_account_profile(app: &AppHandle, state: &AppState, oper
                 .map_err(|_| AppError::Other("Account profile request timed out".into()))??;
             let id = bili_verified_nav_mid(&info, &previous.cookies).ok_or_else(|| AppError::Other("Bilibili account identity missing".into()))?;
             (id, info["data"]["uname"].as_str().map(String::from), info["data"]["face"].as_str().map(String::from))
+        }
+        AuthPlatform::Qq => {
+            let previous = previous.qq.ok_or_else(|| AppError::Other("QQ Music session missing".into()))?;
+            let profile = qq_validate_saved_login(state, &previous).await?;
+            qq_identity = Some((previous.uin.clone(), profile.encrypt_uin));
+            (0, profile.nickname, profile.avatar_url)
         }
         AuthPlatform::Youtube => return Ok(()),
     };
@@ -1478,6 +1595,15 @@ async fn refresh_missing_account_profile(app: &AppHandle, state: &AppState, oper
                 saved.avatar_url = avatar_url.or_else(|| saved.avatar_url.clone());
             }
             AuthPlatform::Youtube => return Ok(()),
+            AuthPlatform::Qq => {
+                let Some(saved) = auth.qq.as_mut().filter(|auth| auth.has_login()) else { return Ok(()); };
+                if let Some((uin, encrypt_uin)) = qq_identity {
+                    saved.uin = uin.or_else(|| saved.uin.clone());
+                    saved.encrypt_uin = encrypt_uin.or_else(|| saved.encrypt_uin.clone());
+                }
+                saved.nickname = nickname.or_else(|| saved.nickname.clone());
+                saved.avatar_url = avatar_url.or_else(|| saved.avatar_url.clone());
+            }
         }
         cookies::save_auth(app, &auth);
     }
@@ -1533,7 +1659,7 @@ pub async fn clear_debug_cookie_storage(
             }
             let invalidated = operations.invalidate_all();
             let previous_auth = std::mem::take(&mut *auth);
-            for platform in ["netease", "bilibili", "youtube"] {
+            for platform in ["netease", "bilibili", "youtube", "qq"] {
                 cookies::expire_platform_cookies(&state.cookie_jar, &previous_auth, platform);
             }
             invalidated
@@ -1559,6 +1685,7 @@ pub async fn logout(platform: String, app: AppHandle, state: State<'_, AppState>
         "netease" => auth.netease = None,
         "bilibili" => auth.bilibili = None,
         "youtube" => auth.youtube = None,
+        "qq" => auth.qq = None,
         _ => return Err(AppError::Other(format!("Unknown platform: {}", platform))),
     }
 
@@ -1600,6 +1727,7 @@ fn platform_cookie_domains(platform: &str) -> &'static [&'static str] {
         "netease" => &["163.com"],
         "bilibili" => &["bilibili.com", "bilivideo.com", "biliapi.net"],
         "youtube" => &["youtube.com", "google.com", "googleapis.com", "ytimg.com"],
+        "qq" => &["qq.com"],
         _ => &[],
     }
 }

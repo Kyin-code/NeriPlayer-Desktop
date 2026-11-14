@@ -129,6 +129,15 @@ const NETEASE_QUALITY_OPTIONS = NETEASE_QUALITY_FALLBACK_ORDER.map(key => ({
   label: key,
 }))
 
+const QQ_QUALITY_OPTIONS = ['standard', 'high', 'lossless']
+  .map(key => ({ key, label: key }))
+
+function qqQualityFromResult(format: string, bitrate?: number): string {
+  const normalizedFormat = format.trim().toLowerCase()
+  if (normalizedFormat === 'flac' || normalizedFormat === 'ape') return 'lossless'
+  return (normalizeBitrateKbps(bitrate) ?? 0) >= 256 ? 'high' : 'standard'
+}
+
 const YOUTUBE_QUALITY_OPTIONS = ['low', 'medium', 'high', 'very_high']
   .map(key => ({ key, label: key }))
 
@@ -900,21 +909,31 @@ function resolveQq(
 ): Promise<ResolvedPlaybackSource | null> {
   const songMid = trackValue(track, 'qq')
   const quality = settings.qqMusicQuality
-  return invoke<{ url: string | null; bitrate: number; format: string }>(
+  return invoke<{
+    url: string | null
+    bitrate: number
+    format: string
+    unavailable_reason?: 'requires_login' | 'no_permission' | 'no_play_url' | 'unknown' | null
+  }>(
     'get_qq_song_url',
     { songMid, quality, requestGeneration: options.requestGeneration },
   ).then(result => {
+    if (result.unavailable_reason === 'requires_login') {
+      throw new PlaybackFailure('requires_login', 'Playback requires login')
+    }
     if (!result.url) return null
     const mimeType = normalizeMimeType(result.format)
     const codec = deriveCodecLabel(mimeType) ?? normalizeCodecName(result.format)
-    const audioInfo = createAudioInfo('qq', quality, codec, mimeType, result.bitrate)
-    audioInfo.qualityOptions = [{ key: quality, label: quality }]
+    const actualQuality = qqQualityFromResult(result.format, result.bitrate)
+    const audioInfo = createAudioInfo('qq', actualQuality, codec, mimeType, result.bitrate)
+    audioInfo.qualityOptions = QQ_QUALITY_OPTIONS
     return createSuccess(track, 'qq', settings, {
       url: result.url,
       bitrate: result.bitrate,
       codec,
       format: result.format,
       mimeType,
+      qualityKey: actualQuality,
       cacheKey: stablePlaybackCacheKey(track, 'qq', quality),
       audioInfo,
     })

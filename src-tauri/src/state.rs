@@ -235,6 +235,7 @@ impl AppState {
 
     pub fn qq(&self) -> crate::api::qq::client::QqMusicClient {
         crate::api::qq::client::QqMusicClient::with_transport(self.transport("qq"))
+            .with_auth(self.auth.lock().qq.clone())
     }
 
     pub fn lrclib(&self) -> crate::api::lrclib::LrcLibClient {

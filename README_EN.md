@@ -98,11 +98,10 @@ covering discovery, queue playback, lyrics, file management, and metadata sync.
 The current scope:
 
 - **Local-first**: playlists, favorites, history, the queue, playback stats, and caches
-  are stored on the device by default. Importing local files does not require a platform login or cloud sync.
+  are stored on the device by default. NetEase, QQ Music, Bilibili, and YouTube Music cloud playlists can be copied into one cross-source local playlist. Importing local files does not require a platform login or cloud sync.
 - **Native audio**: Rust decodes audio and sends it to `cpal` for output.
   The Now Playing WebView handles the interface, word-synced lyrics, and animated backgrounds.
-- **Accounts and content permissions**: sign in to a source platform as needed to access content available to that account. Settings supports web and cookie login for NetEase, Bilibili, and YouTube.
-  QQ Music currently offers limited guest APIs and lyrics/metadata capabilities.
+- **Accounts and content permissions**: sign in to a source platform as needed to access content available to that account. Settings supports web and cookie login for NetEase, Bilibili, YouTube, and QQ Music.
 - **Optional sync**: save metadata to your own GitHub repository or WebDAV target.
   Manual and automatic sync use three-way merging to retain edits from each device.
 - **Cross-device collaboration**: sync and Listen Together follow Android's data models and protocols.
@@ -289,7 +288,7 @@ Text fields and active controls take priority over the relevant keys.
 | NetEase Cloud Music | Login, search, recommendations, playlists/albums, artists, likes, multiple playback qualities, downloads, YRC/translated/romanized lyrics, comments | Membership, regional, and account permissions still apply; alternative sources are an optional playback policy |
 | Bilibili | Login, search, discovery, favorites, creators, DASH audio with MP4 fallback, video parts, downloads, skip ranges, comments | Primarily audio playback from videos; content/account permissions affect streams, and lyrics are matched externally |
 | YouTube Music | Login, home, search, playlists and artists, multiple stream clients, downloads, lyrics | Depends on connectivity, region, sessions, and client availability; compatibility logic does not bypass platform restrictions |
-| QQ Music | Backend search, streaming within guest API availability, downloads, lyrics/metadata matching | Depends on guest API and content availability |
+| QQ Music | Web/cookie login, search, account playlists and details, authenticated streaming, downloads, and lyrics/metadata matching | Membership, copyright, and regional permissions still apply; favorited playlists require an unmasked encrypted UIN, and cloud playlist editing is not yet wired in |
 | Local audio | Multi-folder scans, direct playback, playlist and artist management, tags and lyrics | Paths must exist on the current device; formats depend on available decoders |
 
 The desktop app combines native audio output, device selection, and DSP effects with independent desktop lyrics,
@@ -480,7 +479,7 @@ Sync does not transfer audio files or automatically repair local paths on anothe
 These directions may change with maintainer availability, platform changes, and feedback.
 They have no fixed schedule.
 
-- [ ] Fuller QQ Music account, discovery, and library capabilities
+- [ ] QQ Music cloud playlist editing (create, delete, add/remove tracks, reorder)
 - [ ] Byte-range download resume
 - [ ] In-app automatic updates
 - [ ] Compatibility validation across more operating systems, desktop environments, and multi-device scenarios

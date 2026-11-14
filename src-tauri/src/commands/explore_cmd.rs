@@ -65,6 +65,31 @@ fn str_of(value: &Value) -> String {
     })
 }
 
+async fn qq_song_detail(state: &AppState, song_mid: &str) -> AppResult<ExploreItem> {
+    let detail = state.qq().get_song_detail(song_mid).await?;
+    let track = &detail["req"]["data"]["track_info"];
+    let Some(mid) = track["mid"].as_str().filter(|mid| !mid.is_empty()) else {
+        return Ok(notice("not_found"));
+    };
+    let singer = track["singer"]
+        .as_array()
+        .map(|artists| artists.iter().filter_map(|artist| artist["name"].as_str()).collect::<Vec<_>>().join(" / "))
+        .unwrap_or_default();
+    let album = &track["album"];
+    let cover_url = album["mid"].as_str().filter(|mid| !mid.is_empty()).map(|mid| {
+        format!("https://y.qq.com/music/photo_new/T002R800x800M000{mid}.jpg")
+    });
+    Ok(ExploreItem::Song {
+        id: format!("qq:{mid}"),
+        title: str_of(&track["name"]),
+        artist: singer,
+        album: str_of(&album["name"]),
+        duration_ms: track["interval"].as_u64().unwrap_or(0) * 1000,
+        source: "qq".into(),
+        cover_url,
+    })
+}
+
 // ---------- 网易云 ----------
 
 fn netease_song(song: &Value) -> Option<ExploreItem> {
@@ -209,6 +234,31 @@ pub async fn explore_search(
                 .collect();
             Ok(ExplorePage { items, has_more })
         }
+        "qq" => {
+            let client = state.qq();
+            let searched = client.search_page(&query, page, 20).await?;
+            let rows = searched.songs;
+            let has_more = !rows.is_empty() && if searched.total > 0 {
+                u64::from(page) * 20 < searched.total
+            } else {
+                rows.len() >= 20
+            };
+            let items = rows
+                .into_iter()
+                .map(|row| ExploreItem::Song {
+                    id: format!("qq:{}", row.song_mid),
+                    title: row.song_name,
+                    artist: row.artists.join(" / "),
+                    album: row.album_name,
+                    duration_ms: row.duration_ms,
+                    source: "qq".into(),
+                    cover_url: row.album_mid.as_deref().filter(|mid| !mid.is_empty()).map(|mid| {
+                        format!("https://y.qq.com/music/photo_new/T002R800x800M000{mid}.jpg")
+                    }),
+                })
+                .collect();
+            Ok(ExplorePage { items, has_more })
+        }
         other => Err(AppError::Other(format!("unsupported explore platform: {other}"))),
     }
 }
@@ -225,6 +275,7 @@ enum LinkTarget {
     BiliShort,
     BiliFavorite(u64),
     BiliUploader(u64),
+    QqSong(String),
     YouTubeVideo(String),
     YouTubePlaylist(String),
     YouTubeChannel(String),
@@ -285,6 +336,29 @@ fn recognize(url: &url::Url) -> LinkTarget {
     }
     if host == "163cn.tv" {
         return LinkTarget::NeteaseShort;
+    }
+    let is_qq = host == "y.qq.com" || host.ends_with(".y.qq.com") || host == "i.y.qq.com" || host == "c.y.qq.com";
+    if is_qq {
+        if let Some(song_mid) = query_param(url, "songmid")
+            .or_else(|| query_param(url, "songMid"))
+            .or_else(|| query_param(url, "mid"))
+            .or_else(|| url.fragment().and_then(|fragment| {
+                fragment
+                    .split_once('?')
+                    .and_then(|(_, value)| url::form_urlencoded::parse(value.as_bytes()).find(|(key, _)| key == "songmid").map(|(_, value)| value.into_owned()))
+            }))
+            .filter(|mid| !mid.trim().is_empty())
+        {
+            return LinkTarget::QqSong(song_mid);
+        }
+        if let Some(captures) = regex::Regex::new(r"(?i)(?:^|/)(?:songDetail|song)/(?:[^/?#]+/)?([0-9A-Za-z]{10,20})(?:[/?#]|$)")
+            .expect("qq song path regex")
+            .captures(url.path())
+        {
+            if let Some(mid) = captures.get(1).map(|value| value.as_str().to_string()) {
+                return LinkTarget::QqSong(mid);
+            }
+        }
     }
 
     let is_bili = host == "bilibili.com" || host.ends_with(".bilibili.com") || host == "b23.tv";
@@ -459,6 +533,10 @@ async fn resolve_target(state: &AppState, target: LinkTarget) -> AppResult<Explo
                 subtitle: str_of(&data["sign"]),
             })
         }
+        LinkTarget::QqSong(song_mid) => {
+            let detail = qq_song_detail(state, &song_mid).await?;
+            Ok(detail)
+        }
         LinkTarget::YouTubeVideo(video_id) => {
             let meta = youtube_oembed(state, &format!("https://www.youtube.com/watch?v={video_id}")).await.unwrap_or(Value::Null);
             Ok(ExploreItem::Song {
@@ -632,6 +710,18 @@ mod tests {
         assert_eq!(
             target("https://www.bilibili.com/video/av114?cid=1002"),
             LinkTarget::BiliVideo { bvid: None, avid: Some(114), page: None, cid: Some(1002) }
+        );
+    }
+
+    #[test]
+    fn recognizes_qq_song_links() {
+        assert_eq!(
+            target("https://y.qq.com/n/ryqq/songDetail/002iuMFp4IQ8bN"),
+            LinkTarget::QqSong("002iuMFp4IQ8bN".into())
+        );
+        assert_eq!(
+            target("https://i.y.qq.com/v8/playsong.html?songmid=002iuMFp4IQ8bN"),
+            LinkTarget::QqSong("002iuMFp4IQ8bN".into())
         );
     }
 

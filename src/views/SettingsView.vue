@@ -123,7 +123,7 @@ const {
   showTranslation, showRomanization, lyricBlur, lyricBlurAmount, lyricEmphasisThresholdMs,
   advancedLyrics, preferWordTimedLyrics, defaultLyricSource, dynamicBackground, colorMode, audioReactive,
   lowPerformanceMode, coverBlurBg, coverBlurAmount, coverBlurDarken,
-  neteaseQuality, youtubeQuality, biliQuality,
+  neteaseQuality, qqMusicQuality, youtubeQuality, biliQuality,
   youtubePlaybackSource, neteaseAutoSourceSwitch, neteaseLocalSourceFallback,
   bypassProxy, internationalizationEnabled, exploreSearchHistoryEnabled,
   backgroundImageUri, backgroundImageBlur, backgroundImageAlpha, backgroundImageDim,
@@ -132,7 +132,7 @@ const {
   maxCacheSize, downloadNameTemplate, downloadDir,
   downloadParallelism, downloadAutoFillMetadata, downloadEmbedLyrics,
   downloadFollowPlaybackQuality, downloadNeteaseQuality,
-  downloadYoutubeQuality, downloadBiliQuality,
+  downloadQqMusicQuality, downloadYoutubeQuality, downloadBiliQuality,
   ltServerUrl, ltNickname, ltAllowMemberControl, ltAutoPauseOnMemberChange, ltShareAudioLinks,
   locale: settingLocale,
 } = storeToRefs(settings)
@@ -626,17 +626,25 @@ const biliQualityOptions = computed(() => [
   { value: 'dolby', label: t('settings.q_dolby') },
 ])
 
-type OnlineQualitySource = 'netease' | 'youtube' | 'bilibili'
+const qqQualityOptions = computed(() => [
+  { value: 'standard', label: t('settings.q_standard') },
+  { value: 'high', label: t('settings.q_high') },
+  { value: 'lossless', label: t('settings.q_lossless') },
+])
+
+type OnlineQualitySource = 'netease' | 'qq' | 'youtube' | 'bilibili'
 const qualitySwitching = ref(false)
 
 function qualityForSource(source: OnlineQualitySource): string {
   if (source === 'netease') return neteaseQuality.value
+  if (source === 'qq') return qqMusicQuality.value
   if (source === 'youtube') return youtubeQuality.value
   return biliQuality.value
 }
 
 function setQualityForSource(source: OnlineQualitySource, value: string) {
   if (source === 'netease') neteaseQuality.value = value
+  else if (source === 'qq') qqMusicQuality.value = value
   else if (source === 'youtube') youtubeQuality.value = value
   else biliQuality.value = value
 }
@@ -1451,6 +1459,7 @@ const platformAccounts = computed(() => [
   { key: 'netease', label: t('settings.netease_account'), iconSvg: '/icons/ic_netease.svg', auth: auth.netease, login: auth.loginNetease },
   { key: 'bilibili', label: t('settings.bilibili_account'), iconSvg: '/icons/ic_bilibili.svg', auth: auth.bilibili, login: auth.loginBilibili },
   { key: 'youtube', label: t('settings.youtube_account'), iconSvg: '/icons/ic_youtube.svg', auth: auth.youtube, login: auth.loginYoutube },
+  { key: 'qq', label: t('settings.qq_account'), iconSvg: '/icons/ic_qq_music.svg', auth: auth.qq, login: auth.loginQq },
 ] as const)
 
 // 退出登录确认对话框
@@ -1458,7 +1467,7 @@ const showLogoutConfirm = ref(false)
 const logoutTargetKey = ref('')
 const logoutTargetLabel = ref('')
 const showCookieLogin = ref(false)
-const cookieLoginPlatform = ref<'netease' | 'bilibili' | 'youtube'>('netease')
+const cookieLoginPlatform = ref<'netease' | 'bilibili' | 'youtube' | 'qq'>('netease')
 
 function requestLogout(key: string, label: string) {
   logoutTargetKey.value = key
@@ -2419,6 +2428,10 @@ useEscapeClose(
           <div class="setting-info"><div class="setting-title">{{ t('settings.bili_quality') }}</div></div>
           <CustomSelect v-model="downloadBiliQuality" :options="biliQualityOptions" :label="t('settings.bili_quality')" />
         </div>
+        <div class="setting-card sub-card">
+          <div class="setting-info"><div class="setting-title">{{ t('settings.qq_quality') }}</div></div>
+          <CustomSelect v-model="downloadQqMusicQuality" :options="qqQualityOptions" :label="t('settings.qq_quality')" />
+        </div>
       </template>
 
       <div class="setting-card" style="cursor: pointer" @click="openDownloadTemplateDialog">
@@ -3060,6 +3073,15 @@ useEscapeClose(
           <div class="setting-title">{{ t('settings.bili_quality') }}</div>
           <div class="chip-wrap">
             <button v-for="o in biliQualityOptions" :key="o.value" class="m3-chip sm" :class="{ active: biliQuality === o.value }" :disabled="qualitySwitching" @click="handleQualityChange('bilibili', o.value)">{{ o.label }}</button>
+          </div>
+        </div>
+      </div>
+      <div class="setting-card quality-card">
+        <div class="setting-icon-wrap"><span class="material-symbols-rounded">music_note</span></div>
+        <div class="setting-info">
+          <div class="setting-title">{{ t('settings.qq_quality') }}</div>
+          <div class="chip-wrap">
+            <button v-for="o in qqQualityOptions" :key="o.value" class="m3-chip sm" :class="{ active: qqMusicQuality === o.value }" :disabled="qualitySwitching" @click="handleQualityChange('qq', o.value)">{{ o.label }}</button>
           </div>
         </div>
       </div>

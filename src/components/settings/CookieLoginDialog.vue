@@ -6,7 +6,7 @@ import M3Dialog from '@/components/ui/M3Dialog.vue'
 
 const props = defineProps<{
   open: boolean
-  platform: 'netease' | 'bilibili' | 'youtube'
+  platform: 'netease' | 'bilibili' | 'youtube' | 'qq'
 }>()
 const emit = defineEmits<{ 'update:open': [value: boolean] }>()
 
@@ -22,6 +22,7 @@ const requiredCookies = computed(() => ({
   netease: ['MUSIC_U'],
   bilibili: ['SESSDATA'],
   youtube: ['SAPISID', '__Secure-1PAPISID', '__Secure-3PAPISID'],
+  qq: ['uin', 'qm_keyst'],
 }[props.platform]))
 const confirmDisabled = computed(() => submitting.value || !rawCookies.value.trim())
 

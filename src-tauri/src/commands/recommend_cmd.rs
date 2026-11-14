@@ -101,8 +101,30 @@ pub async fn get_user_playlists(
             let client = state.youtube();
             client.get_library_playlists(&yt_auth).await
         }
+        "qq" => {
+            if !state.auth.lock().qq.as_ref().is_some_and(|auth| auth.has_login()) {
+                return Err(AppError::Api("QQ Music not logged in".into()));
+            }
+            let client = state.qq();
+            let (created, mut favorites) = client.get_account_playlists().await?;
+            let mut playlists = created;
+            playlists.append(&mut favorites);
+            let mut seen = std::collections::HashSet::new();
+            playlists.retain(|playlist| seen.insert(playlist.id));
+            Ok(serde_json::json!({ "playlists": playlists }))
+        }
         _ => Err(AppError::Api(format!("Unknown platform: {}", platform))),
     }
+}
+
+/// 获取 QQ 音乐歌单详情（自动补全分页歌曲）
+#[tauri::command]
+pub async fn get_qq_playlist_detail(
+    playlist_id: u64,
+    dir_id: Option<u64>,
+    state: State<'_, AppState>,
+) -> AppResult<Value> {
+    state.qq().get_playlist_detail(playlist_id, dir_id.unwrap_or(0)).await
 }
 
 /// 获取用户账号信息（多平台）

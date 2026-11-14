@@ -204,7 +204,7 @@ const playbackSourceLabel = computed(() => {
 const playbackSourceIcon = computed(() => {
   const id = player.currentTrack?.id || ''
   if (id.startsWith('netease:')) return 'netease'
-  if (id.startsWith('qq:')) return 'music_note'
+  if (id.startsWith('qq:')) return 'qq'
   if (id.startsWith('bilibili:')) return 'smart_display'
   if (id.startsWith('youtube:')) return 'play_circle'
   return 'folder'
@@ -2241,6 +2241,11 @@ const sliderActiveColor = computed(() => dynamicColorVars.value['--np-primary'] 
               <span
                 v-if="playbackSourceIcon === 'netease'"
                 class="source-badge-icon source-badge-icon--netease"
+                aria-hidden="true"
+              />
+              <span
+                v-else-if="playbackSourceIcon === 'qq'"
+                class="source-badge-icon source-badge-icon--qq"
                 aria-hidden="true"
               />
               <span v-else class="material-symbols-rounded source-badge-icon">{{ playbackSourceIcon }}</span>
@@ -4495,6 +4500,14 @@ const sliderActiveColor = computed(() => dynamicColorVars.value['--np-primary'] 
   flex-shrink: 0;
   background: rgba(255, 255, 255, 0.7);
   mask: url('/icons/ic_netease.svg') center / contain no-repeat;
+}
+
+.source-badge-icon--qq {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  background: rgba(255, 255, 255, 0.7);
+  mask: url('/icons/ic_qq_music.svg') center / contain no-repeat;
 }
 
 .source-badge-label {

@@ -40,8 +40,8 @@ const isFocused = ref(false)
 // 平台 Tab
 // 探索页不含 QQ 音乐（QQ 的搜索/播放/账号能力仍保留在其它模块）
 // 「链接」页对齐 Android LINK_RECOGNITION：粘贴分享链接直接识别出歌曲、歌单或歌手
-type PlatformTab = 'netease' | 'bilibili' | 'youtube' | 'link'
-const PLATFORM_KEYS: PlatformTab[] = ['netease', 'bilibili', 'youtube', 'link']
+type PlatformTab = 'netease' | 'bilibili' | 'youtube' | 'qq' | 'link'
+const PLATFORM_KEYS: PlatformTab[] = ['netease', 'bilibili', 'youtube', 'qq', 'link']
 // 国际化开启时 YouTube Music 为高优先级来源: tab 提前且作为默认平台
 const ytmFirst = settings.internationalizationEnabled
 const initialPlatform = PLATFORM_KEYS.includes(String(route.query.platform) as PlatformTab)
@@ -54,6 +54,7 @@ const platformTabs = computed(() => {
     { key: 'netease', label: t('settings.netease_account'), icon: '/icons/ic_netease.svg' },
     { key: 'bilibili', label: t('settings.bilibili_account'), icon: '/icons/ic_bilibili.svg' },
     { key: 'youtube', label: t('settings.youtube_account'), icon: '/icons/ic_youtube.svg' },
+    { key: 'qq', label: t('settings.qq_account'), icon: '/icons/ic_qq_music.svg' },
   ]
   if (settings.internationalizationEnabled) {
     tabs.unshift(...tabs.splice(2, 1))
@@ -63,7 +64,7 @@ const platformTabs = computed(() => {
 })
 
 // 每个平台记住自己上次选的分类，切回来不用重选
-const searchKinds = ref<Record<Exclude<PlatformTab, 'link'>, ExploreKind>>({ netease: 'songs', bilibili: 'videos', youtube: 'songs' })
+const searchKinds = ref<Record<Exclude<PlatformTab, 'link'>, ExploreKind>>({ netease: 'songs', bilibili: 'videos', youtube: 'songs', qq: 'songs' })
 const activeKind = computed<ExploreKind>(() => activeTab.value === 'link' ? 'songs' : searchKinds.value[activeTab.value])
 const kindOptions = computed(() => activeTab.value === 'link' ? [] : EXPLORE_KINDS[activeTab.value])
 const KIND_ICONS: Record<ExploreKind, string> = {
@@ -646,12 +647,23 @@ onMounted(() => {
           </button>
         </div>
         <div class="link-examples">
-          <div v-for="example in ['netease', 'bilibili', 'youtube']" :key="example" class="link-example">
+          <div v-for="example in ['netease', 'bilibili', 'youtube', 'qq']" :key="example" class="link-example">
             <span class="tab-icon" :style="{ maskImage: `url(/icons/ic_${example}.svg)` }"></span>
             <div>
               <strong>{{ t(`settings.${example}_account`) }}</strong>
               <p>{{ t(`explore.link_example_${example}`) }}</p>
             </div>
+          </div>
+        </div>
+      </template>
+
+      <!-- QQ 音乐 Tab：搜索并播放 -->
+      <template v-else-if="activeTab === 'qq'">
+        <div class="platform-hero qq">
+          <span class="tab-icon large" :style="{ maskImage: 'url(/icons/ic_qq_music.svg)' }"></span>
+          <div>
+            <h2>{{ t('settings.qq_account') }}</h2>
+            <p>{{ auth.qq.loggedIn ? t('settings.signed_in_as', { name: auth.qq.nickname || '—' }) : t('explore.qq_explore_hint') }}</p>
           </div>
         </div>
       </template>
@@ -1119,6 +1131,7 @@ onMounted(() => {
 
   &.bilibili { --platform-color: #00a1d6; }
   &.youtube { --platform-color: #ff0033; }
+  &.qq { --platform-color: #31c27c; }
   &.link { --platform-color: var(--md-primary); }
 
   .tab-icon { background: var(--platform-color); }

@@ -7,6 +7,8 @@ pub struct AuthState {
     pub netease: Option<NeteaseAuth>,
     pub bilibili: Option<BiliAuth>,
     pub youtube: Option<YouTubeAuth>,
+    #[serde(default)]
+    pub qq: Option<QqAuth>,
 }
 
 /// 网易云登录凭证
@@ -35,6 +37,21 @@ pub struct YouTubeAuth {
     pub avatar_url: Option<String>,
     #[serde(default)]
     pub auth_user: Option<String>,
+}
+
+/// QQ 音乐登录凭证
+///
+/// QQ 音乐网页登录态依赖 uin 与音乐 key；不同入口会分别使用
+/// `qm_keyst` 和 `qqmusic_key`，两者都保留。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QqAuth {
+    pub cookies: Vec<CookieEntry>,
+    pub uin: Option<String>,
+    pub nickname: Option<String>,
+    pub avatar_url: Option<String>,
+    /// QQ 音乐部分账号接口使用加密后的 UIN；旧凭据没有该字段时按需补齐。
+    #[serde(default)]
+    pub encrypt_uin: Option<String>,
 }
 
 /// 持久化的单条 Cookie
@@ -73,6 +90,32 @@ impl YouTubeAuth {
     pub fn get_sapisid(&self) -> Option<&str> {
         youtube_sapisid(&self.cookies)
     }
+}
+
+impl QqAuth {
+    pub fn has_login(&self) -> bool {
+        qq_login_identity(&self.cookies).is_some()
+    }
+}
+
+pub fn qq_cookie_value<'a>(cookies: &'a [CookieEntry], names: &[&str]) -> Option<&'a str> {
+    names.iter().find_map(|name| {
+        cookies
+            .iter()
+            .find(|cookie| cookie.name.eq_ignore_ascii_case(name) && !cookie.value.trim().is_empty())
+            .map(|cookie| cookie.value.trim())
+    })
+}
+
+/// QQ 网页登录态的有效身份：uin + 音乐 key。
+pub fn qq_login_identity(cookies: &[CookieEntry]) -> Option<(&str, &str)> {
+    let uin = qq_cookie_value(cookies, &["uin", "qqmusic_uin", "loginUin", "p_uin"])?;
+    let key = qq_cookie_value(cookies, &["qm_keyst", "qqmusic_key"])?;
+    Some((uin, key))
+}
+
+pub fn qq_encrypt_uin_cookie(cookies: &[CookieEntry]) -> Option<&str> {
+    qq_cookie_value(cookies, &["encryptUin", "encrypt_uin", "euin"])
 }
 
 pub(crate) fn youtube_sapisid(cookies: &[CookieEntry]) -> Option<&str> {
@@ -115,6 +158,7 @@ pub struct AuthStatusResponse {
     pub netease: AuthInfo,
     pub bilibili: AuthInfo,
     pub youtube: AuthInfo,
+    pub qq: AuthInfo,
 }
 
 impl AuthState {
@@ -163,6 +207,20 @@ impl AuthState {
                     avatar_url: None,
                 },
             },
+            qq: match &self.qq {
+                Some(a) => AuthInfo {
+                    platform: "qq".into(),
+                    logged_in: a.has_login(),
+                    nickname: a.nickname.clone(),
+                    avatar_url: a.avatar_url.clone(),
+                },
+                None => AuthInfo {
+                    platform: "qq".into(),
+                    logged_in: false,
+                    nickname: None,
+                    avatar_url: None,
+                },
+            },
         }
     }
 }
@@ -179,6 +237,28 @@ mod tests {
         assert_eq!(super::youtube_auth_user(" 2 "), Some("2"));
         let legacy: YouTubeAuth = serde_json::from_str(r#"{"cookies":[]}"#).unwrap();
         assert_eq!(legacy.selected_auth_user(), None);
+    }
+
+    #[test]
+    fn qq_login_requires_uin_and_a_music_key_alias() {
+        let cookies = vec![
+            CookieEntry { name: "uin".into(), value: "12345".into(), domain: ".qq.com".into() },
+            CookieEntry { name: "qqmusic_key".into(), value: "W_X_key".into(), domain: ".qq.com".into() },
+        ];
+        assert_eq!(super::qq_login_identity(&cookies), Some(("12345", "W_X_key")));
+        assert_eq!(super::qq_login_identity(&cookies[..1]), None);
+    }
+
+    #[test]
+    fn qq_encrypted_uin_reads_euin_alias() {
+        for name in ["encryptUin", "encrypt_uin", "euin"] {
+            let cookies = [CookieEntry {
+                name: name.into(),
+                value: "encrypted-uin".into(),
+                domain: ".qq.com".into(),
+            }];
+            assert_eq!(super::qq_encrypt_uin_cookie(&cookies), Some("encrypted-uin"), "{name}");
+        }
     }
 
     #[test]

@@ -77,7 +77,7 @@ assert.deepEqual(calls.findLast(call => call.command === 'import_config').args, 
   filePath: 'fixture.json', password: ' fixture password ', confirmedAndroid: true,
 })
 assert.deepEqual(applied, [{ locale: 'zh-CN' }])
-assert.deepEqual(accountChanges, ['check', 'netease', 'bilibili', 'youtube'], 'import must refresh IDs and invalidate old account caches')
+assert.deepEqual(accountChanges, ['check', 'netease', 'bilibili', 'youtube', 'qq'], 'import must refresh IDs and invalidate old account caches')
 assert.deepEqual(accountChecks, [{ invalidatePending: ['netease'] }], 'only imported account platforms may cancel pending authentication')
 assert.equal(storage.get('neri:lt-uuid'), 'fixture-uuid')
 assert.equal(notices.at(-1), 'settings.import_config_success')

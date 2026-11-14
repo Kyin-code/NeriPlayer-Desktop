@@ -7,16 +7,18 @@ pub enum AuthPlatform {
     Netease,
     Bilibili,
     Youtube,
+    Qq,
 }
 
 impl AuthPlatform {
-    pub const ALL: [Self; 3] = [Self::Netease, Self::Bilibili, Self::Youtube];
+    pub const ALL: [Self; 4] = [Self::Netease, Self::Bilibili, Self::Youtube, Self::Qq];
 
     pub fn from_name(name: &str) -> Option<Self> {
         match name {
             "netease" => Some(Self::Netease),
             "bilibili" => Some(Self::Bilibili),
             "youtube" => Some(Self::Youtube),
+            "qq" => Some(Self::Qq),
             _ => None,
         }
     }
@@ -26,6 +28,7 @@ impl AuthPlatform {
             Self::Netease => "netease",
             Self::Bilibili => "bilibili",
             Self::Youtube => "youtube",
+            Self::Qq => "qq",
         }
     }
 
@@ -34,6 +37,7 @@ impl AuthPlatform {
             Self::Netease => 0,
             Self::Bilibili => 1,
             Self::Youtube => 2,
+            Self::Qq => 3,
         }
     }
 }
@@ -52,9 +56,9 @@ impl AuthOperation {
 
 #[derive(Default)]
 pub struct AuthOperations {
-    generations: [u64; 3],
-    profile_attempts: [Option<ProfileAttempt>; 3],
-    pending_logins: [Option<u64>; 3],
+    generations: [u64; 4],
+    profile_attempts: [Option<ProfileAttempt>; 4],
+    pending_logins: [Option<u64>; 4],
 }
 
 struct ProfileAttempt {
@@ -86,7 +90,7 @@ impl AuthOperations {
         }
     }
 
-    pub fn invalidate_all(&mut self) -> [AuthOperation; 3] {
+    pub fn invalidate_all(&mut self) -> [AuthOperation; 4] {
         AuthPlatform::ALL.map(|platform| self.begin(platform))
     }
 
