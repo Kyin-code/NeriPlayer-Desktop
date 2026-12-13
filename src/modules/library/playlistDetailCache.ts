@@ -1,5 +1,5 @@
-import type { TrackInfo } from '@/stores/player'
-import { getCachedValue, setCachedValue } from '@/utils/persistentCache'
+import type { TrackInfo } from '@/types/track'
+import { getCachedValue, removeCachedValue, setCachedValue } from '@/modules/persistence/persistentCache'
 
 const PLAYLIST_DETAIL_CACHE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000
 const PLAYLIST_DETAIL_CACHE_MAX_ENTRIES = 200
@@ -77,10 +77,15 @@ function shortHash(value: string): string {
   return (hash >>> 0).toString(16).padStart(8, '0')
 }
 
+/** 缓存键里的账号段：只放账号标识的短哈希，不把昵称等原文写进缓存键 */
+export function accountCacheScope(account?: string | null): string {
+  return account ? `account-${shortHash(account)}` : 'public'
+}
+
 export function playlistDetailCacheKey(kind: string, id: string | number, account?: string | null): string {
   const key = `${kind}:${id}`
   if (kind !== 'netease-playlist' || !NETEASE_RADAR_PLAYLIST_IDS.has(String(id))) return key
-  return `${key}:${account ? `account-${shortHash(account)}` : 'public'}`
+  return `${key}:${accountCacheScope(account)}`
 }
 
 export async function readPlaylistDetailCache<T extends PlaylistDetailCacheValue>(key: string): Promise<T | null> {
@@ -89,6 +94,29 @@ export async function readPlaylistDetailCache<T extends PlaylistDetailCacheValue
 
 export function writePlaylistDetailCache<T extends PlaylistDetailCacheValue>(key: string, value: T) {
   void saveCachedPlaylistDetail(key, value)
+}
+
+/**
+ * 用完整列表替换缓存：空列表不会写进缓存，列表确实清空时要删掉旧缓存，
+ * 否则下次打开或请求失败时仍显示已不存在的曲目
+ */
+export async function replacePlaylistDetailCache<T extends PlaylistDetailCacheValue>(key: string, value: T) {
+  if (value.tracks.length > 0) await saveCachedPlaylistDetail(key, value)
+  else await removeCachedValue('platform_detail', key)
+}
+
+/**
+ * 网络结果没加载完整时，已展示的缓存若曲目更多就继续沿用，
+ * 避免一次分页中断把列表和缓存一起截短
+ */
+export async function shouldKeepCachedDetail(
+  preview: CachedDetailPreview,
+  incomplete: boolean,
+  cachedCount: () => number,
+  freshCount: number,
+): Promise<boolean> {
+  if (!incomplete) return false
+  return (await preview.shown()) && cachedCount() > freshCount
 }
 
 export interface CachedDetailPreview {

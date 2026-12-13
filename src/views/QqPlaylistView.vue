@@ -7,7 +7,7 @@ import { useDownloadStore } from '@/stores/download'
 import { useAuthStore } from '@/stores/auth'
 import { useDelayedFlag } from '@/composables/useDelayedFlag'
 import { useI18n } from 'vue-i18n'
-import { invoke } from '@tauri-apps/api/core'
+import { getQqPlaylistDetail } from '@/modules/library/qqPlaylist'
 import AddToPlaylistDialog from '@/components/AddToPlaylistDialog.vue'
 import BilibiliCoverImage from '@/components/BilibiliCoverImage.vue'
 import ContextMenu from '@/components/ui/ContextMenu.vue'
@@ -141,7 +141,7 @@ async function loadDetail() {
   })
 
   try {
-    const data = await invoke<any>('get_qq_playlist_detail', { playlistId: detailId, dirId })
+    const data = await getQqPlaylistDetail(detailId, dirId)
     cached.markFresh()
     playlistName.value = data?.name || ''
     coverUrl.value = data?.coverUrl || ''
@@ -149,7 +149,7 @@ async function loadDetail() {
     playCount.value = data?.playCount || 0
     description.value = data?.description || ''
     creator.value = data?.creator || ''
-    tracks.value = (data?.songs || []).map((song: any) => ({
+    tracks.value = (data?.songs || []).map(song => ({
       id: `qq:${song.mid || song.id}`,
       title: song.name || '',
       artist: (song.artists || []).join(', '),
@@ -160,7 +160,7 @@ async function loadDetail() {
     }))
     saveDetailCache(cacheKey)
     recordOpen()
-  } catch (e: any) {
+  } catch (e) {
     if (await cached.shown()) recordOpen()
     else error.value = e?.toString() || t('player.load_failed')
   } finally {

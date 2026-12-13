@@ -3,23 +3,14 @@
 // macOS 用 Command，Windows / Linux 用 Ctrl。三端统一走 primaryModifier()
 // 判断，避免各处散落 metaKey/ctrlKey 分支。
 
-export type DesktopPlatform = 'mac' | 'windows' | 'linux'
-
-function rawPlatform(): string {
-  // 模块加载时就会调用；Node 20 等非浏览器环境没有全局 navigator
-  if (typeof navigator === 'undefined') return ''
-  const data = (navigator as unknown as { userAgentData?: { platform?: string } }).userAgentData
-  return (data?.platform || navigator.platform || navigator.userAgent || '').toLowerCase()
-}
-
-export function detectPlatform(): DesktopPlatform {
-  const value = rawPlatform()
-  if (/mac|iphone|ipad|darwin/.test(value)) return 'mac'
-  if (/win/.test(value)) return 'windows'
-  return 'linux'
-}
+import { detectPlatform } from '@/utils/platform'
 
 export const isMacPlatform = detectPlatform() === 'mac'
+export const isWindowsPlatform = detectPlatform() === 'windows'
+
+/// 全局鼠标钩子只在 Windows 上存在：其它平台没有原生鼠标钩子，
+/// 全局鼠标键只是应用内生效，此时不能因为存在全局绑定就跳过应用内动作。
+export const hasNativeMouseHook = isWindowsPlatform
 
 /// 主修饰键是否按下：macOS 为 ⌘，其余为 Ctrl
 export function hasPrimaryModifier(event: KeyboardEvent): boolean {

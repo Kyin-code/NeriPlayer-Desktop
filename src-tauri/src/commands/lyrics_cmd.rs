@@ -1,13 +1,75 @@
-use crate::error::AppResult;
-use crate::lyrics::manager::LyricsManager;
-use crate::lyrics::matcher::{LyricMatcher, MatchRequest, RankedMatch};
-use crate::lyrics::parser::{self, LyricLine};
-use crate::lyrics::sanitize;
-use crate::lyrics::{FetchedLyrics, LyricSource};
 use crate::state::AppState;
+use neri_common::error::AppResult;
+use neri_library::lyrics::manager::LyricsManager;
+use neri_library::lyrics::matcher::{LyricMatcher, MatchRequest, RankedMatch};
+use neri_library::lyrics::parser::{self, LyricLine};
+use neri_library::lyrics::sanitize;
+use neri_library::lyrics::{FetchedLyrics, LyricSource, QqSongLyrics};
 use std::time::Instant;
 use tauri::ipc::Channel;
 use tauri::State;
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BiliSubtitleTracks {
+    bvid: String,
+    cid: u64,
+    subtitle: serde_json::Value,
+    login_required: bool,
+}
+
+/// Resolve the current part and return its tracks, with an explicit unauthenticated state.
+#[tauri::command]
+pub async fn get_bili_subtitle_tracks(
+    bvid: String,
+    avid: Option<u64>,
+    cid: Option<u64>,
+    hints: Option<super::settings_cmd::BiliSongHints>,
+    state: State<'_, AppState>,
+) -> AppResult<BiliSubtitleTracks> {
+    let client = state.bilibili();
+    if !client.has_login_session() {
+        return Ok(BiliSubtitleTracks {
+            bvid,
+            cid: cid.unwrap_or(0),
+            subtitle: serde_json::Value::Null,
+            login_required: true,
+        });
+    }
+    let hints = hints.unwrap_or_default();
+    let (bvid, cid) =
+        super::settings_cmd::resolve_bili_subtitle_target(&client, bvid, avid, cid, &hints).await?;
+    let subtitle = client.get_player_subtitles(&bvid, cid).await?;
+    Ok(BiliSubtitleTracks {
+        bvid,
+        cid,
+        subtitle,
+        login_required: false,
+    })
+}
+
+/// Fetch validated caption JSON using the subtitle transport that rejects redirects.
+#[tauri::command]
+pub async fn get_bili_subtitle_payload(
+    url: String,
+    bvid: String,
+    state: State<'_, AppState>,
+) -> AppResult<serde_json::Value> {
+    state
+        .bilibili()
+        .get_subtitle_payload(state.subtitle_transport(), &url, &bvid)
+        .await
+}
+
+/// Read local caption files on the blocking pool before attempting online CC subtitles.
+#[tauri::command]
+pub async fn load_local_lyrics(audio_path: String) -> AppResult<Vec<LyricLine>> {
+    tokio::task::spawn_blocking(move || {
+        neri_library::lyrics::manager::load_local_sidecar_lyrics(&audio_path).unwrap_or_default()
+    })
+    .await
+    .map_err(|error| neri_common::error::AppError::Other(format!("Load local lyrics: {error}")))
+}
 
 /// 自动识别 LRC / YRC(逐字), 支持逐字歌词编辑往返
 ///
@@ -20,7 +82,9 @@ pub async fn parse_lrc_content(
 ) -> AppResult<Vec<LyricLine>> {
     let lines = parser::parse_auto(&content);
     Ok(match title {
-        Some(title) => sanitize::sanitize_matched_lines(lines, &title, artist.as_deref().unwrap_or(""), ""),
+        Some(title) => {
+            sanitize::sanitize_matched_lines(lines, &title, artist.as_deref().unwrap_or(""), "")
+        }
         None => lines,
     })
 }
@@ -34,10 +98,29 @@ pub async fn fetch_word_timed_lyrics(
 ) -> AppResult<FetchedLyrics> {
     let manager = LyricsManager::with_transport(
         state.transport("lyrics"),
-        crate::auth::cookies::read_netease_csrf(&state.cookie_jar),
+        neri_platform::auth::cookie_jar::read_netease_csrf(&state.cookie_jar),
     );
-    let fetched = manager.fetch_word_timed_lyrics(&title, &artist, duration_ms).await?;
+    let fetched = manager
+        .fetch_word_timed_lyrics(&title, &artist, duration_ms)
+        .await?;
     Ok(sanitize_fetched(fetched, &title, &artist))
+}
+
+/// 「获取歌曲信息」选中 QQ 结果后再取它的歌词：QQ 搜索只给元数据（对齐 Android），
+/// 开着逐词偏好时同时查 AMLL TTML，有逐字歌词就用它
+#[tauri::command]
+pub async fn fetch_qq_song_lyrics(
+    song_mid: String,
+    title: String,
+    artist: String,
+    duration_ms: u64,
+    prefer_word_timed: bool,
+    state: State<'_, AppState>,
+) -> AppResult<QqSongLyrics> {
+    // AMLL 歌词在后端选择前已经去掉制作信息和歌名行
+    LyricsManager::with_transport(state.transport("lyrics"), String::new())
+        .fetch_qq_song_lyrics(&song_mid, &title, &artist, duration_ms, prefer_word_timed)
+        .await
 }
 
 /// 在线取到的歌词去掉制作信息、歌名歌手标题行；用户自己的本地歌词文件原样保留
@@ -53,18 +136,29 @@ fn sanitize_fetched(fetched: FetchedLyrics, title: &str, artist: &str) -> Fetche
 
 /// 网易云音译轨原文（romalrc）；同步来的歌词缺音译时补上，对齐 Android loadNeteaseRomanizedFallback
 #[tauri::command]
-pub async fn fetch_netease_romanized_lyric(song_id: u64, state: State<'_, AppState>) -> AppResult<Option<String>> {
+pub async fn fetch_netease_romanized_lyric(
+    song_id: u64,
+    state: State<'_, AppState>,
+) -> AppResult<Option<String>> {
     let lyrics = state.netease().get_lyrics(song_id).await?;
     Ok(lyrics.romalrc.filter(|text| !text.trim().is_empty()))
 }
 
 /// 歌词编辑器「匹配」：按所选平台搜索并排序候选，每个候选带完整歌词行
 #[tauri::command]
-pub async fn match_lyrics(request: MatchRequest, on_results: Channel<Vec<RankedMatch>>, state: State<'_, AppState>) -> AppResult<Vec<RankedMatch>> {
+pub async fn match_lyrics(
+    request: MatchRequest,
+    on_results: Channel<Vec<RankedMatch>>,
+    state: State<'_, AppState>,
+) -> AppResult<Vec<RankedMatch>> {
     let started = Instant::now();
     let sources = request.sources.clone();
     let matcher = LyricMatcher::new(state.transport("lyrics"), state.netease());
-    let results = matcher.find(request, |results| { let _ = on_results.send(results.to_vec()); }).await;
+    let results = matcher
+        .find(request, |results| {
+            let _ = on_results.send(results.to_vec());
+        })
+        .await;
     log::info!(
         target: "lyrics-command",
         "match sources={sources:?} results={} top={:?} elapsed_ms={}",
@@ -79,7 +173,7 @@ pub async fn match_lyrics(request: MatchRequest, on_results: Channel<Vec<RankedM
 pub async fn load_lyrics_file(path: String) -> AppResult<Vec<LyricLine>> {
     let content = tokio::fs::read_to_string(&path)
         .await
-        .map_err(|e| crate::error::AppError::Other(format!("Read lyrics: {}", e)))?;
+        .map_err(|e| neri_common::error::AppError::Other(format!("Read lyrics: {}", e)))?;
     // 本地歌词文件可能是 LRC 或 YRC, 统一自动解析
     Ok(parser::parse_auto(&content))
 }
@@ -96,6 +190,8 @@ pub async fn fetch_lyrics(
     netease_id: Option<u64>,
     qq_song_mid: Option<String>,
     youtube_video_id: Option<String>,
+    album: Option<String>,
+    prefer_word_timed: Option<bool>,
     state: State<'_, AppState>,
 ) -> AppResult<FetchedLyrics> {
     let started = Instant::now();
@@ -110,7 +206,12 @@ pub async fn fetch_lyrics(
     );
     let manager = LyricsManager::with_transport(
         state.transport("lyrics"),
-        crate::auth::cookies::read_netease_csrf(&state.cookie_jar),
+        neri_platform::auth::cookie_jar::read_netease_csrf(&state.cookie_jar),
+    )
+    .with_netease(state.netease())
+    .with_match_preferences(
+        album.as_deref().unwrap_or_default(),
+        prefer_word_timed.unwrap_or(true),
     );
     let result = manager
         .fetch_lyrics(

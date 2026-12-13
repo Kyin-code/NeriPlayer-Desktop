@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict'
-import { readFile } from 'node:fs/promises'
+import { readdir, readFile } from 'node:fs/promises'
 import { ref } from 'vue'
 import ts from 'typescript'
 
-const source = await readFile(new URL('../src/stores/player.ts', import.meta.url), 'utf8')
+// player store 拆成 player.ts 与 player/ 下的切片，拼接全部源码后按名称查找实现
+const playerDir = new URL('../src/stores/player/', import.meta.url)
+const playerFiles = [new URL('../src/stores/player.ts', import.meta.url),
+  ...(await readdir(playerDir)).filter(name => name.endsWith('.ts')).sort().map(name => new URL(name, playerDir))]
+const source = (await Promise.all(playerFiles.map(file => readFile(file, 'utf8')))).join('\n')
 const parsed = ts.createSourceFile('player.ts', source, ts.ScriptTarget.ES2022, true)
 const names = ['moveQueueItem', 'persistedPlayerState']
 const functions = new Map()
@@ -32,6 +36,9 @@ const track = (id, title = id, playlistKey) => ({
   source: 'netease', coverUrl: '', audioUrl: '', ...(playlistKey ? { playlistKey } : {}),
 })
 
+// 局域网成员接管期间落盘的进房前播放；null 表示没有接管
+let lanGuestSession = null
+
 function fixture({
   tracks = [track('a'), track('b'), track('c'), track('d'), track('e')],
   currentIndex = 2, playing = true, shuffle = true, blocked = false,
@@ -55,6 +62,7 @@ function fixture({
     shuffleEnabled: ref(shuffle), repeatMode: ref('all'), volume: ref(0.6), durationMs: ref(180000),
     buildPersistedPlaybackQueue,
     useSettingsStore: () => ({ keepProgress: true, keepPlaybackMode: true }),
+    lanTakeover: () => lanGuestSession && { persistedSession: () => lanGuestSession },
     currentRenderedPosition: () => positionMs.value,
     blockedByListenTogether(source) { calls.push(['blockedByListenTogether', source]); return blocked },
     useListenTogetherStore: () => ({
@@ -173,6 +181,23 @@ async function test(name, run) {
   try { await run(); passed++; console.log(`PASS ${name}`) }
   catch (error) { failed++; console.error(`FAIL ${name}: ${error.message}`) }
 }
+
+await test('persists the guest playback from before joining a LAN room instead of the room queue', () => {
+  const state = fixture()
+  const own = [track('x'), track('y')]
+  lanGuestSession = { tracks: own, index: 1, current: own[1], positionMs: 777, repeat: 'one', shuffle: false }
+  try {
+    const persisted = state.persistedPlayerState()
+    assert.deepEqual(persisted.queue.map(item => item.id), ['x', 'y'])
+    assert.equal(persisted.queueIndex, 1)
+    assert.equal(persisted.currentTrackId, 'y')
+    assert.equal(persisted.positionMs, 777)
+    assert.equal(persisted.repeatMode, 'one')
+    assert.equal(persisted.shuffleEnabled, false)
+  } finally {
+    lanGuestSession = null
+  }
+})
 
 const forwardShuffle = { bag: [4, 0, 1], history: [3, 2, 3], future: [0, 4] }
 const backwardShuffle = { bag: [4, 0, 3], history: [2, 1, 2], future: [0, 4] }

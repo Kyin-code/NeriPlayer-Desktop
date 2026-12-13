@@ -6,7 +6,7 @@ defineOptions({ name: 'ExploreView' })
 import { useI18n } from 'vue-i18n'
 import { readText } from '@tauri-apps/plugin-clipboard-manager'
 import {
-  EXPLORE_KINDS, useExploreSearchStore,
+  exploreKindsFor, useExploreSearchStore,
   type ExploreCollection, type ExploreItem, type ExploreKind, type ExploreSong,
 } from '@/stores/exploreSearch'
 import { usePlayerStore, type TrackInfo } from '@/stores/player'
@@ -21,10 +21,15 @@ import TrackContextMenu from '@/components/TrackContextMenu.vue'
 import CollectionContextMenu from '@/components/CollectionContextMenu.vue'
 import { collectionWebUrl, type CollectionMenuTarget } from '@/utils/collectionLinks'
 import { formatTrackDuration as formatDuration } from '@/utils/timeFormat'
+import { biliCreatorStats } from '@/modules/search/creatorMeta'
+import { neteaseFailureText } from '@/modules/search/neteaseFailure'
+import { homeFeedItemToTrack, youtubeHomeItemKind } from '@/modules/youtube/youtubeHomeLayout'
+import { biliPlaylistRoute } from '@/modules/library/biliPlaylistReference'
+import { biliPlaylistWebUrl } from '@/components/library/favoriteLinks'
 
 const router = useRouter()
 const route = useRoute()
-const { t } = useI18n()
+const { t, locale } = useI18n()
 const searchStore = useExploreSearchStore()
 const player = usePlayerStore()
 const auth = useAuthStore()
@@ -38,7 +43,6 @@ const searchQuery = ref('')
 const isFocused = ref(false)
 
 // 平台 Tab
-// 探索页不含 QQ 音乐（QQ 的搜索/播放/账号能力仍保留在其它模块）
 // 「链接」页对齐 Android LINK_RECOGNITION：粘贴分享链接直接识别出歌曲、歌单或歌手
 type PlatformTab = 'netease' | 'bilibili' | 'youtube' | 'qq' | 'link'
 const PLATFORM_KEYS: PlatformTab[] = ['netease', 'bilibili', 'youtube', 'qq', 'link']
@@ -64,11 +68,12 @@ const platformTabs = computed(() => {
 })
 
 // 每个平台记住自己上次选的分类，切回来不用重选
-const searchKinds = ref<Record<Exclude<PlatformTab, 'link'>, ExploreKind>>({ netease: 'songs', bilibili: 'videos', youtube: 'songs', qq: 'songs' })
+const searchKinds = ref<Record<Exclude<PlatformTab, 'link'>, ExploreKind>>({ netease: 'songs', bilibili: 'songs', youtube: 'songs', qq: 'songs' })
 const activeKind = computed<ExploreKind>(() => activeTab.value === 'link' ? 'songs' : searchKinds.value[activeTab.value])
-const kindOptions = computed(() => activeTab.value === 'link' ? [] : EXPLORE_KINDS[activeTab.value])
+const kindOptions = computed(() => activeTab.value === 'link' ? [] : exploreKindsFor(activeTab.value, settings.youtubeHideMusicVideos))
 const KIND_ICONS: Record<ExploreKind, string> = {
   songs: 'music_note', playlists: 'queue_music', artists: 'person', videos: 'smart_display', creators: 'account_circle',
+  albums: 'album', featured_playlists: 'queue_music', community_playlists: 'queue_music',
 }
 function selectKind(kind: ExploreKind) {
   if (activeTab.value === 'link' || searchKinds.value[activeTab.value] === kind) return
@@ -143,12 +148,22 @@ const youtubeDiscoveryQueries = [
   { key: 'yt-focus', labelKey: 'explore.yt_shelf_focus', query: 'focus chill music' },
 ]
 
+// 每次作废都换一个请求号：按旧内容偏好发出的关键词货架晚到时不能再填回来
+const discoveryRequestIds = { bilibili: 0, youtube: 0 }
+
+function resetYoutubeDiscoveryShelves() {
+  discoveryRequestIds.youtube++
+  youtubeDiscoveryShelves.value = []
+  isLoadingYoutubeDiscovery.value = false
+}
+
 async function loadDiscoveryShelves(platform: 'bilibili' | 'youtube') {
   const queries = platform === 'bilibili' ? biliDiscoveryQueries : youtubeDiscoveryQueries
   const loading = platform === 'bilibili' ? isLoadingBiliDiscovery : isLoadingYoutubeDiscovery
   const target = platform === 'bilibili' ? biliDiscoveryShelves : youtubeDiscoveryShelves
   if (target.value.length > 0 || loading.value) return
 
+  const requestId = ++discoveryRequestIds[platform]
   loading.value = true
   try {
     const results = await Promise.all(queries.map(async q => {
@@ -159,25 +174,28 @@ async function loadDiscoveryShelves(platform: 'bilibili' | 'youtube') {
         return { key: q.key, labelKey: q.labelKey, platform, items: [] }
       }
     }))
-    target.value = results.filter(shelf => shelf.items.length > 0)
+    if (requestId === discoveryRequestIds[platform]) target.value = results.filter(shelf => shelf.items.length > 0)
   } finally {
-    loading.value = false
+    if (requestId === discoveryRequestIds[platform]) loading.value = false
   }
 }
 
-async function loadYoutubeHomeFeedIfAvailable() {
-  if (!auth.youtube.loggedIn || recommend.homeFeedShelves.length > 0) return
-  await recommend.fetchHomeFeed()
+const youtubeFeedShelves = computed(() => recommend.homeFeedShelves.filter(shelf => shelf.items.length > 0).slice(0, 4))
+
+/// 游客和登录用户都先看 YouTube Music 首页信息流的前几个货架，取不到才退回关键词货架。
+/// Android getExplorePlaylists 登录时先给资料库歌单、游客只取首页歌单卡，这里仍沿用桌面端的货架展示
+async function loadYoutubeDiscovery() {
+  if (!auth.statusChecked) return
+  await recommend.ensureHomeFeed(auth.youtube.loggedIn)
+  if (activeTab.value === 'youtube' && youtubeFeedShelves.value.length === 0) void loadDiscoveryShelves('youtube')
 }
 
-// 登录态是启动后异步拉回来的：只在挂载/切 tab 时判一次，
-// 若挂载时正停在 YouTube tab 且登录态尚未到位就会永远空着
+// 登录态是启动后异步拉回来的：查完或登录状态变了再按当前身份拉，
+// 否则挂载时正停在 YouTube tab 就会一直空着或停在旧身份的内容上
 watch(
-  () => auth.youtube.loggedIn,
-  (loggedIn) => {
-    if (!loggedIn || activeTab.value !== 'youtube') return
-    void loadDiscoveryShelves('youtube')
-    void loadYoutubeHomeFeedIfAvailable()
+  [() => auth.statusChecked, () => auth.youtube.loggedIn],
+  () => {
+    if (activeTab.value === 'youtube') void loadYoutubeDiscovery()
   },
 )
 
@@ -205,12 +223,29 @@ function runSearch() {
 }
 watch(searchQuery, (q) => {
   if (searchTimer) clearTimeout(searchTimer)
-  if (!q.trim()) { searchStore.clear(); return }
+  if (!q.trim()) {
+    searchStore.clear()
+    // 回到发现状态：搜索期间内容偏好变过的话关键词货架已作废，这里按新偏好补载
+    if (activeTab.value === 'youtube') void loadYoutubeDiscovery()
+    return
+  }
   // 粘贴链接不需要等用户停手
   searchTimer = setTimeout(runSearch, activeTab.value === 'link' ? 0 : 300)
 })
 watch(activeKind, () => {
   if (searchQuery.value.trim()) runSearch()
+})
+
+// 内容偏好已交给后端：隐藏 MV 时从视频分类退回歌曲，正在看的 YouTube 搜索或发现页按新目录重取（对齐 Android updateYouTubeBrowseContext）
+watch(() => recommend.youtubeCatalogRevision, () => {
+  const kindHidden = !exploreKindsFor('youtube', settings.youtubeHideMusicVideos).includes(searchKinds.value.youtube)
+  if (kindHidden) searchKinds.value = { ...searchKinds.value, youtube: 'songs' }
+  // 关键词货架没有内容标签，前端没法按新偏好过滤：换目录就整组作废，下次按新偏好重取
+  resetYoutubeDiscoveryShelves()
+  if (activeTab.value !== 'youtube') return
+  if (!searchQuery.value.trim()) void loadYoutubeDiscovery()
+  // 分类变了时由 activeKind 的监听重搜
+  else if (!kindHidden) runSearch()
 })
 
 // 页面被 KeepAlive 缓存：离开探索页时 route.query 属于别的页面，不能据此清空搜索
@@ -224,6 +259,12 @@ function retrySearch() {
   if (searchQuery.value.trim()) runSearch()
 }
 
+// 网易云风控、限流不能显示成通用的“检查网络”，要告诉用户该换网络还是稍后再试
+const searchFailureText = computed(() => {
+  const failure = neteaseFailureText(searchStore.error)
+  return failure ? t(failure.key, failure.params) : t('explore.search_failed')
+})
+
 async function pasteLink() {
   try {
     const text = (await readText())?.trim()
@@ -233,7 +274,7 @@ async function pasteLink() {
   }
 }
 
-// 列表滚到底自动加载下一页（网易云、B 站；YouTube 后端一次取满）
+// 列表滚到底自动加载下一页（网易云、B 站按页码，YouTube 按游标）
 const loadMoreSentinel = ref<HTMLElement | null>(null)
 let loadMoreObserver: IntersectionObserver | null = null
 watch(loadMoreSentinel, (element) => {
@@ -275,9 +316,22 @@ function openResult(item: ExploreItem) {
   openCollection(item)
 }
 
+/** 合集元数据缺名称时按 id 起名（对齐 Android explore_link_bili_playlist_fallback）：详情页没有名称就不能收藏 */
+function collectionName(item: ExploreCollection): string {
+  if (item.name || item.platform !== 'bilibili' || !item.collection_mid) return item.name
+  return t('explore.link_bili_playlist_fallback', { id: item.id })
+}
+
 function collectionRoute(item: ExploreCollection): RouteLocationRaw {
   if (item.kind === 'playlist') {
     if (item.platform === 'netease') return { name: 'netease-playlist', params: { id: item.id } }
+    // 合集分享链接解析出的是 UP 主合集，要带 mid 按空间归档分页，不能当收藏夹打开
+    if (item.platform === 'bilibili' && item.collection_mid) {
+      return biliPlaylistRoute({
+        id: item.id, kind: 'COLLECTION', mid: String(item.collection_mid), name: collectionName(item),
+        coverUrl: item.cover_url ?? '', trackCount: item.track_count, uploader: item.subtitle,
+      }) ?? { name: 'explore' }
+    }
     if (item.platform === 'bilibili') return { name: 'bili-playlist', params: { mediaId: item.id } }
     return { name: 'youtube-playlist', params: { browseId: item.id } }
   }
@@ -300,6 +354,11 @@ function collectionMeta(item: ExploreCollection): string {
   const [songs, albums] = item.subtitle.split('|')
   if (item.platform === 'netease' && albums !== undefined) {
     return t('explore.artist_meta', { songs: Number(songs) || 0, albums: Number(albums) || 0 })
+  }
+  if (item.platform === 'bilibili') {
+    const stats = biliCreatorStats(item, locale.value)
+    if (stats) return t('explore.bili_creator_meta', stats)
+    return item.subtitle || t('explore.bili_creator_uid', { mid: item.id })
   }
   return item.subtitle
 }
@@ -332,7 +391,7 @@ watch(() => route.query.platform, (platform) => {
 // 播放页「找不到这位创作者」时带 kind=creators/artists 跳来，直接落在对应分类
 watch(() => route.query.kind, (kind) => {
   if (route.name !== 'explore' || typeof kind !== 'string' || activeTab.value === 'link') return
-  if (EXPLORE_KINDS[activeTab.value].includes(kind as ExploreKind)) selectKind(kind as ExploreKind)
+  if (kindOptions.value.includes(kind as ExploreKind)) selectKind(kind as ExploreKind)
 }, { immediate: true })
 
 // 切换平台 Tab 时，如果有搜索关键词则重新搜索
@@ -342,10 +401,7 @@ watch(activeTab, (tab) => {
     return
   }
   if (tab === 'bilibili') void loadDiscoveryShelves('bilibili')
-  if (tab === 'youtube') {
-    void loadDiscoveryShelves('youtube')
-    void loadYoutubeHomeFeedIfAvailable()
-  }
+  if (tab === 'youtube') void loadYoutubeDiscovery()
 })
 
 // 工具函数
@@ -376,7 +432,9 @@ function openResultMenu(event: MouseEvent, item: ExploreItem) {
   else if (item.kind !== 'notice') {
     collectionMenuRef.value?.open(event, {
       route: collectionRoute(item),
-      webUrl: collectionWebUrl(item.platform, item.kind, item.id),
+      webUrl: item.platform === 'bilibili' && item.collection_mid
+        ? biliPlaylistWebUrl('COLLECTION', item.id, String(item.collection_mid))
+        : collectionWebUrl(item.platform, item.kind, item.id),
     })
   }
 }
@@ -407,44 +465,39 @@ function platformLabel(source?: string) {
   }
 }
 
-function youtubeShelfTrack(item: HomeFeedItem): TrackInfo {
-  return {
-    id: `youtube:${item.videoId}`,
-    title: item.title,
-    artist: item.subtitle || 'YouTube Music',
-    album: '',
-    durationMs: item.durationMs || 0,
-    coverUrl: item.coverUrl || '',
-    audioUrl: '',
-  }
-}
-
+// 与首页同一套卡片分类：歌单和专辑进歌单详情页，歌手进创作者页，其余能播放的当歌曲
 function youtubeShelfTarget(item: HomeFeedItem): CollectionMenuTarget | null {
-  if (!item.browseId) return null
-  const isArtist = /ARTIST|USER_CHANNEL/.test(item.pageType?.toUpperCase() || '') || item.browseId.startsWith('UC')
+  const kind = youtubeHomeItemKind(item)
+  const browseId = item.browseId?.trim()
+  if (!kind || kind === 'track' || !browseId) return null
+  const isArtist = kind === 'artist'
   return {
     route: isArtist
-      ? { name: 'youtube-artist', params: { browseId: item.browseId }, query: { name: item.title, cover: item.coverUrl, subtitle: item.subtitle } }
-      : { name: 'youtube-playlist', params: { browseId: item.browseId } },
-    webUrl: collectionWebUrl('youtube', isArtist ? 'artist' : item.browseId.startsWith('MPRE') ? 'album' : 'playlist', item.browseId),
+      ? { name: 'youtube-artist', params: { browseId }, query: { name: item.title, cover: item.coverUrl, subtitle: item.subtitle } }
+      : { name: 'youtube-playlist', params: { browseId } },
+    webUrl: collectionWebUrl('youtube', isArtist ? 'artist' : kind === 'album' ? 'album' : 'playlist', browseId),
   }
 }
 
-function openYoutubeShelfMenu(event: MouseEvent, item: HomeFeedItem) {
+// 歌曲卡片与首页同一套转换：副标题拆出歌手和专辑，不把“歌曲 • 歌手 • 播放量”整段当歌手
+function openYoutubeShelfMenu(event: MouseEvent, item: HomeFeedItem, shelfTitle: string) {
   const target = youtubeShelfTarget(item)
-  if (target) collectionMenuRef.value?.open(event, target)
-  else if (item.videoId) trackMenuRef.value?.open(event, youtubeShelfTrack(item))
+  if (target) {
+    collectionMenuRef.value?.open(event, target)
+    return
+  }
+  const track = homeFeedItemToTrack(item, shelfTitle)
+  if (track) trackMenuRef.value?.open(event, track)
 }
 
-function goToYoutubeShelfItem(item: HomeFeedItem) {
+function goToYoutubeShelfItem(item: HomeFeedItem, shelfTitle: string) {
   const target = youtubeShelfTarget(item)
   if (target) {
     void router.push(target.route)
     return
   }
-  if (item.videoId) {
-    player.play(youtubeShelfTrack(item))
-  }
+  const track = homeFeedItemToTrack(item, shelfTitle)
+  if (track) player.play(track)
 }
 
 // 初始化
@@ -454,10 +507,7 @@ onMounted(() => {
     loadQualityByTag('tag_all')
   }
   if (activeTab.value === 'bilibili') void loadDiscoveryShelves('bilibili')
-  if (activeTab.value === 'youtube') {
-    void loadDiscoveryShelves('youtube')
-    void loadYoutubeHomeFeedIfAvailable()
-  }
+  if (activeTab.value === 'youtube') void loadYoutubeDiscovery()
 })
 </script>
 
@@ -497,7 +547,7 @@ onMounted(() => {
       </button>
     </div>
 
-    <!-- 分类：网易云 歌曲/歌单/歌手，YouTube Music 歌曲/视频/创作者 -->
+    <!-- 分类：网易云 歌曲/歌单/歌手，YouTube Music 歌曲/视频/专辑/精选歌单/社区歌单/创作者，B 站 歌曲/视频/创作者 -->
     <div v-if="kindOptions.length > 1" class="kind-chips" role="tablist">
       <button
         v-for="kind in kindOptions"
@@ -551,7 +601,7 @@ onMounted(() => {
           @contextmenu="openResultMenu($event, item)"
         >
           <div class="result-cover" :class="{ round: item.kind === 'artist' }">
-            <BilibiliCoverImage v-if="item.cover_url" :src="item.cover_url" loading="lazy">
+            <BilibiliCoverImage v-if="item.cover_url" :src="item.cover_url" :thumbnail="[88, 88]" loading="lazy">
               <span class="material-symbols-rounded filled">{{ item.kind === 'song' ? 'music_note' : item.kind === 'artist' ? 'person' : 'queue_music' }}</span>
             </BilibiliCoverImage>
             <span v-else class="material-symbols-rounded filled">{{ item.kind === 'song' ? 'music_note' : item.kind === 'artist' ? 'person' : 'queue_music' }}</span>
@@ -562,7 +612,7 @@ onMounted(() => {
               <div class="result-meta">{{ item.artist }}<span v-if="item.album && !item.album.startsWith('Bilibili|')"> · {{ item.album }}</span></div>
             </template>
             <template v-else>
-              <div class="result-title">{{ item.name || t(item.kind === 'artist' ? 'explore.kind_artists' : 'explore.kind_playlists') }}</div>
+              <div class="result-title">{{ collectionName(item) || t(item.kind === 'artist' ? 'explore.kind_artists' : 'explore.kind_playlists') }}</div>
               <div class="result-meta">{{ collectionMeta(item) }}</div>
             </template>
           </div>
@@ -581,7 +631,7 @@ onMounted(() => {
     <!-- 搜索失败：与无结果区分开，并允许重试 -->
     <div v-else-if="isSearching && searchStore.error" class="empty-state" style="padding: 40px 0">
       <span class="material-symbols-rounded" style="font-size: 32px; opacity: 0.4">wifi_off</span>
-      <p class="empty-desc" style="margin-top: 8px">{{ t('explore.search_failed') }}</p>
+      <p class="empty-desc failure-desc" style="margin-top: 8px">{{ searchFailureText }}</p>
       <button class="retry-btn" @click="retrySearch">{{ t('player.retry') }}</button>
     </div>
 
@@ -648,7 +698,7 @@ onMounted(() => {
         </div>
         <div class="link-examples">
           <div v-for="example in ['netease', 'bilibili', 'youtube', 'qq']" :key="example" class="link-example">
-            <span class="tab-icon" :style="{ maskImage: `url(/icons/ic_${example}.svg)` }"></span>
+            <span class="tab-icon" :style="{ maskImage: `url(/icons/ic_${example === 'qq' ? 'qq_music' : example}.svg)` }"></span>
             <div>
               <strong>{{ t(`settings.${example}_account`) }}</strong>
               <p>{{ t(`explore.link_example_${example}`) }}</p>
@@ -670,13 +720,6 @@ onMounted(() => {
 
       <!-- B站 Tab：默认发现内容 -->
       <template v-else-if="activeTab === 'bilibili'">
-        <div class="platform-hero bilibili">
-          <span class="tab-icon large" :style="{ maskImage: 'url(/icons/ic_bilibili.svg)' }"></span>
-          <div>
-            <h2>{{ t('settings.bilibili_account') }}</h2>
-            <p>{{ t('explore.bili_hint') }} · {{ t('explore.bili_discovery_hint') }}</p>
-          </div>
-        </div>
         <div v-if="isLoadingBiliDiscovery" class="loading-state">
           <span class="material-symbols-rounded spinning">progress_activity</span>
         </div>
@@ -691,7 +734,7 @@ onMounted(() => {
             <div class="discovery-row">
               <div v-for="item in shelf.items" :key="item.id" class="discovery-card video" @click="playDiscoveryItem(item)" @contextmenu="trackMenuRef?.open($event, discoveryTrack(item))">
                 <div class="discovery-cover wide">
-                  <BilibiliCoverImage v-if="item.cover_url" :src="item.cover_url" loading="lazy">
+                  <BilibiliCoverImage v-if="item.cover_url" :src="item.cover_url" :thumbnail="[336, 189]" loading="lazy">
                     <span class="material-symbols-rounded filled">movie</span>
                   </BilibiliCoverImage>
                   <span v-else class="material-symbols-rounded filled">movie</span>
@@ -706,21 +749,13 @@ onMounted(() => {
 
       <!-- YouTube Tab：默认发现内容 -->
       <template v-else-if="activeTab === 'youtube'">
-        <div class="platform-hero youtube">
-          <span class="tab-icon large" :style="{ maskImage: 'url(/icons/ic_youtube.svg)' }"></span>
-          <div>
-            <h2>{{ t('settings.youtube_account') }}</h2>
-            <p>{{ auth.youtube.loggedIn ? t('explore.yt_feed_hint') : t('explore.yt_hint') }}</p>
-          </div>
-        </div>
-
-        <div v-if="auth.youtube.loggedIn && recommend.homeFeedShelves.length > 0" class="discovery-stack">
-          <section v-for="shelf in recommend.homeFeedShelves.slice(0, 4)" :key="shelf.title" class="discovery-shelf">
+        <div v-if="youtubeFeedShelves.length > 0" class="discovery-stack">
+          <section v-for="(shelf, shelfIndex) in youtubeFeedShelves" :key="shelf.continuationKey || `${shelfIndex}:${shelf.title}`" class="discovery-shelf">
             <div class="discovery-header">
               <h2 class="section-title">{{ shelf.title }}</h2>
             </div>
             <div class="discovery-row">
-              <div v-for="item in shelf.items.slice(0, 10)" :key="item.browseId || item.videoId || item.title" class="discovery-card" @click="goToYoutubeShelfItem(item)" @contextmenu="openYoutubeShelfMenu($event, item)">
+              <div v-for="item in shelf.items.slice(0, 10)" :key="item.browseId || item.videoId || item.title" class="discovery-card" @click="goToYoutubeShelfItem(item, shelf.title)" @contextmenu="openYoutubeShelfMenu($event, item, shelf.title)">
                 <div class="discovery-cover">
                   <BilibiliCoverImage v-if="item.coverUrl" :src="item.coverUrl" loading="lazy">
                     <span class="material-symbols-rounded filled">music_note</span>
@@ -734,7 +769,7 @@ onMounted(() => {
           </section>
         </div>
 
-        <div v-if="isLoadingYoutubeDiscovery" class="loading-state">
+        <div v-else-if="recommend.homeFeedLoading || recommend.homeFeedLoadingMore || isLoadingYoutubeDiscovery" class="loading-state">
           <span class="material-symbols-rounded spinning">progress_activity</span>
         </div>
         <div v-else-if="youtubeDiscoveryShelves.length > 0" class="discovery-stack">
@@ -767,13 +802,25 @@ onMounted(() => {
 </template>
 
 <style scoped lang="scss">
-.explore-view { padding: 20px 28px 32px; }
+/* 探索页（Clean）：大标题 + 胶囊搜索 + 分段平台切换；内容限宽居中，与首页、详情页同一套留白 */
+.explore-view {
+  container-type: inline-size;
+  padding: 22px clamp(18px, 3.2vw, 44px) 32px;
+
+  > * { max-width: 1480px; margin-left: auto; margin-right: auto; }
+}
+
+/* 分段控件宽度随内容，靠左对齐（而不是被上面的居中规则挤到中间） */
+.explore-view > .platform-tabs {
+  margin-left: max(0px, calc((100% - 1480px) / 2));
+  margin-right: auto;
+}
 
 .page-title {
-  font-size: 28px;
-  font-weight: 700;
-  letter-spacing: -0.5px;
-  margin-bottom: 20px;
+  font-size: calc(clamp(26px, 3.4cqi, 36px) * var(--text-scale));
+  font-weight: 750;
+  letter-spacing: -0.02em;
+  margin-bottom: 18px;
 }
 
 /* 搜索栏 */
@@ -781,18 +828,18 @@ onMounted(() => {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 0 16px;
-  height: 48px;
+  padding: 0 8px 0 16px;
+  height: 46px;
   background: var(--md-surface-container-high);
-  border-radius: var(--radius-xl);
-  border: 2px solid transparent;
-  transition: background var(--duration-short), border-color var(--duration-short), box-shadow var(--duration-medium);
+  border-radius: var(--radius-full);
+  transition: background var(--duration-short), box-shadow var(--duration-short);
   margin-bottom: 16px;
 
+  &:hover:not(.focused) { background: color-mix(in srgb, var(--md-on-surface) 5%, var(--md-surface-container-high)); }
+
   &.focused {
-    background: var(--md-surface-container-highest);
-    border-color: var(--md-primary);
-    box-shadow: 0 0 0 4px rgba(208, 188, 255, 0.08);
+    background: var(--md-surface-container-lowest);
+    box-shadow: 0 0 0 2px var(--md-primary), var(--shadow-2);
   }
 
   .search-icon {
@@ -806,7 +853,7 @@ onMounted(() => {
     border: none;
     background: none;
     color: var(--md-on-surface);
-    font-size: 14px;
+    font-size: var(--fs-14);
     outline: none;
     font-family: inherit;
 
@@ -824,46 +871,52 @@ onMounted(() => {
   color: var(--md-on-surface-variant);
   transition: background var(--duration-short);
 
-  &:hover { background: var(--md-surface-variant); }
+  &:hover { background: var(--state-hover); }
 }
 
-/* 三平台 Tab */
+/* 平台切换：Clean 分段胶囊（替代 M3 下划线 Tab），选中项抬成白色拇指 */
 .platform-tabs {
   display: flex;
-  gap: 0;
-  margin-bottom: 20px;
-  border-bottom: 1px solid var(--md-outline-variant);
+  gap: 2px;
+  width: fit-content;
+  max-width: 100%;
+  margin-bottom: 18px;
+  padding: 3px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  border-radius: var(--radius-full);
+  background: var(--md-surface-container-high);
+
+  &::-webkit-scrollbar { display: none; }
 }
 
 .platform-tab {
-  flex: 1;
   display: flex;
   align-items: center;
   justify-content: center;
   gap: 8px;
-  padding: 12px 0;
-  font-size: 13px;
+  height: 34px;
+  padding: 0 16px 0 12px;
+  font-size: var(--fs-13);
   font-weight: 500;
   color: var(--md-on-surface-variant);
-  border-bottom: 2px solid transparent;
-  border-radius: var(--radius-md, 12px) var(--radius-md, 12px) 0 0;
-  transition: color var(--duration-short), border-color var(--duration-short);
+  border-radius: var(--radius-full);
+  transition: color var(--duration-short), background var(--duration-short), box-shadow var(--duration-short);
   cursor: pointer;
   user-select: none;
   position: relative;
+  flex-shrink: 0;
 
-  &:hover {
-    color: var(--md-on-surface);
-    background: var(--md-surface-container);
-  }
+  &:hover:not(.active) { color: var(--md-on-surface); }
 
   &.active {
-    color: var(--md-primary);
-    border-bottom-color: var(--md-primary);
+    color: var(--md-on-surface);
+    font-weight: 600;
+    background: var(--md-surface-container-lowest);
+    box-shadow: var(--shadow-1), 0 0 0 0.5px var(--hairline);
 
-    .tab-icon {
-      background: var(--md-primary);
-    }
+    .tab-icon { background: var(--md-primary); }
+    .tab-symbol { color: var(--md-primary); }
   }
 }
 
@@ -905,21 +958,23 @@ onMounted(() => {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 34px;
+  height: 32px;
   padding: 0 14px 0 10px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--md-outline-variant);
-  color: var(--md-on-surface-variant);
-  font-size: 13px;
+  border-radius: var(--radius-full);
+  border: 0;
+  background: var(--md-surface-container-high);
+  color: var(--md-on-surface);
+  font-size: var(--fs-13);
   font-weight: 500;
   transition: background var(--duration-short) var(--ease-standard), color var(--duration-short) var(--ease-standard), border-color var(--duration-short) var(--ease-standard);
 
   .material-symbols-rounded { font-size: 18px; }
-  &:hover { background: var(--md-surface-container-high); }
+  &:hover:not(.active) { background: color-mix(in srgb, var(--md-on-surface) 6%, var(--md-surface-container-high)); }
   &.active {
-    background: var(--md-secondary-container);
-    color: var(--md-on-secondary-container);
-    border-color: transparent;
+    background: color-mix(in srgb, var(--md-primary) 14%, var(--md-surface-container-low));
+    color: var(--md-on-primary-container);
+    box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--md-primary) 60%, transparent);
+    font-weight: 600;
   }
 }
 
@@ -940,7 +995,7 @@ onMounted(() => {
   border-radius: var(--radius-full);
   background: var(--md-primary);
   color: var(--md-on-primary);
-  font-size: 13px;
+  font-size: var(--fs-13);
   font-weight: 600;
 
   .material-symbols-rounded { font-size: 18px; }
@@ -962,8 +1017,8 @@ onMounted(() => {
   background: var(--md-surface-container);
 
   .tab-icon { margin-top: 2px; background: var(--md-primary); }
-  strong { font-size: 13px; }
-  p { margin-top: 4px; font-size: 12px; color: var(--md-on-surface-variant); line-height: 1.5; overflow-wrap: anywhere; }
+  strong { font-size: var(--fs-13); }
+  p { margin-top: 4px; font-size: var(--fs-12); color: var(--md-on-surface-variant); line-height: 1.5; overflow-wrap: anywhere; }
 }
 
 .link-notice {
@@ -975,8 +1030,8 @@ onMounted(() => {
   background: var(--md-surface-container);
 
   > .material-symbols-rounded { color: var(--md-primary); }
-  strong { font-size: 14px; }
-  p { margin-top: 4px; font-size: 13px; color: var(--md-on-surface-variant); }
+  strong { font-size: var(--fs-14); }
+  p { margin-top: 4px; font-size: var(--fs-13); color: var(--md-on-surface-variant); }
 }
 
 /* Tag 选择区 */
@@ -996,7 +1051,7 @@ onMounted(() => {
 }
 
 .search-history-title {
-  font-size: 14px;
+  font-size: var(--fs-14);
   font-weight: 600;
   color: var(--md-on-surface-variant);
 }
@@ -1006,7 +1061,7 @@ onMounted(() => {
   background: none;
   padding: 4px 8px;
   border-radius: 8px;
-  font-size: 12px;
+  font-size: var(--fs-12);
   color: var(--md-primary);
   cursor: pointer;
 
@@ -1026,24 +1081,24 @@ onMounted(() => {
   height: 32px;
   padding: 0 14px;
   border-radius: 999px;
-  font-size: 12px;
+  font-size: var(--fs-13);
   font-weight: 500;
-  border: 1px solid var(--md-outline-variant);
-  background: var(--md-surface);
-  color: var(--md-on-surface);
+  border: 0;
+  background: transparent;
+  color: var(--md-on-surface-variant);
   cursor: pointer;
-  transition: background var(--duration-short), border-color var(--duration-short), color var(--duration-short);
+  transition: background var(--duration-short), color var(--duration-short);
   user-select: none;
 
   &:hover {
-    background: var(--md-surface-container-high);
-    border-color: var(--md-outline);
+    background: var(--state-hover);
+    color: var(--md-on-surface);
   }
 
   &.active {
-    background: var(--md-secondary-container);
-    color: var(--md-on-secondary-container);
-    border-color: var(--md-secondary);
+    background: var(--md-inverse-surface);
+    color: var(--md-inverse-on-surface);
+    font-weight: 600;
   }
 }
 
@@ -1051,23 +1106,25 @@ onMounted(() => {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  font-size: 12px;
-  color: var(--md-primary);
-  padding: 4px 8px;
-  border-radius: var(--radius-sm);
+  font-size: var(--fs-12);
+  color: var(--md-on-surface-variant);
+  font-weight: 600;
+  padding: 4px 10px;
+  border-radius: var(--radius-full);
   cursor: pointer;
-  transition: background var(--duration-short);
+  transition: background var(--duration-short), color var(--duration-short);
 
   &:hover {
-    background: color-mix(in srgb, var(--md-primary) 8%, transparent);
+    background: var(--state-hover);
+    color: var(--md-on-surface);
   }
 }
 
 /* 歌单网格 */
 .playlist-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
-  gap: 14px;
+  grid-template-columns: repeat(auto-fill, minmax(156px, 1fr));
+  gap: 22px 18px;
 }
 
 .playlist-card {
@@ -1087,6 +1144,10 @@ onMounted(() => {
   display: flex;
   align-items: center;
   justify-content: center;
+  box-shadow: var(--shadow-1), inset 0 0 0 1px var(--hairline);
+  transition: box-shadow 220ms var(--ease-emphasized);
+
+  .playlist-card:hover & { box-shadow: var(--shadow-2), inset 0 0 0 1px var(--hairline); }
 
   img {
     width: 100%;
@@ -1101,7 +1162,7 @@ onMounted(() => {
 }
 
 .playlist-name {
-  font-size: 12px;
+  font-size: var(--fs-12);
   font-weight: 500;
   margin-top: 6px;
   overflow: hidden;
@@ -1110,7 +1171,7 @@ onMounted(() => {
 }
 
 .playlist-count {
-  font-size: 11px;
+  font-size: var(--fs-11);
   color: var(--md-on-surface-variant);
   margin-top: 2px;
 }
@@ -1143,7 +1204,7 @@ onMounted(() => {
   }
 
   p {
-    font-size: 13px;
+    font-size: var(--fs-13);
     color: var(--md-on-surface-variant);
   }
 }
@@ -1162,7 +1223,7 @@ onMounted(() => {
 
   p {
     margin-top: 2px;
-    font-size: 12px;
+    font-size: var(--fs-12);
     color: var(--md-on-surface-variant);
   }
 }
@@ -1204,7 +1265,7 @@ onMounted(() => {
 
 .discovery-title {
   margin-top: 7px;
-  font-size: 12px;
+  font-size: var(--fs-12);
   font-weight: 700;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1213,7 +1274,7 @@ onMounted(() => {
 
 .discovery-meta {
   margin-top: 2px;
-  font-size: 11px;
+  font-size: var(--fs-11);
   color: var(--md-on-surface-variant);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1250,19 +1311,26 @@ onMounted(() => {
 }
 
 .empty-desc {
-  font-size: 13px;
+  font-size: var(--fs-13);
   color: var(--md-on-surface-variant);
   opacity: 0.6;
+}
+
+/* 网易云风控提示是一整段说明，限制行宽并居中 */
+.failure-desc {
+  max-width: 520px;
+  text-align: center;
+  line-height: 1.5;
 }
 
 .retry-btn {
   margin-top: 12px;
   padding: 6px 18px;
-  border: 1px solid var(--md-outline-variant);
+  border: 1px solid var(--hairline);
   border-radius: var(--radius-full);
   background: transparent;
   color: var(--md-primary);
-  font-size: 13px;
+  font-size: var(--fs-13);
   cursor: pointer;
   transition: background var(--duration-short) var(--ease-standard);
 
@@ -1328,7 +1396,7 @@ onMounted(() => {
 }
 
 .result-title {
-  font-size: 14px;
+  font-size: var(--fs-14);
   font-weight: 500;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1336,7 +1404,7 @@ onMounted(() => {
 }
 
 .result-meta {
-  font-size: 12px;
+  font-size: var(--fs-12);
   color: var(--md-on-surface-variant);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1344,7 +1412,7 @@ onMounted(() => {
 }
 
 .result-source {
-  font-size: 11px;
+  font-size: var(--fs-11);
   font-weight: 500;
   color: var(--md-primary);
   padding: 2px 8px;
@@ -1355,7 +1423,7 @@ onMounted(() => {
 }
 
 .result-duration {
-  font-size: 12px;
+  font-size: var(--fs-12);
   font-weight: 600;
   color: var(--md-on-surface-variant);
   font-variant-numeric: tabular-nums;

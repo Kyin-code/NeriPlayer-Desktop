@@ -1,4 +1,4 @@
-import type { TrackInfo } from '@/stores/player'
+import type { TrackInfo } from '@/types/track'
 import { COVER_SIZE_LIST, withCoverSize } from '@/utils/trackCover'
 
 export const NETEASE_HOME_SECTIONS = [
@@ -33,6 +33,34 @@ export interface HomeSectionState {
   playlists: HomePlaylist[]
   loading: boolean
   error: string | null
+  /** 失败不展示（对齐 Android hidden）：没有旧内容时整块连同标题都不渲染，有旧内容时只留内容；error 照常保留，记作已加载 */
+  hidden?: boolean
+}
+
+export const BILI_SHELF_BLOCK = 'bili-favorites'
+// B 站收藏架原本排在新歌榜后面
+const BILI_SHELF_AFTER = NETEASE_HOME_SECTIONS.findIndex(section => section.key === 'top_new')
+
+/**
+ * 把 B 站收藏架插进首页的网易云分区块：块的 key 是分区 key，并排榜单用 + 连接。
+ * 新歌榜被风控隐藏时跟在它前面最近一个还显示的块后，前面都不显示时排在最前，不会跟着榜单一起消失
+ */
+export function insertBiliShelf<T extends { key: string }>(blocks: readonly T[]): Array<T | { key: typeof BILI_SHELF_BLOCK; biliShelf: true }> {
+  const order: readonly string[] = NETEASE_HOME_SECTIONS.map(section => section.key)
+  const beforeShelf = (key: string) => {
+    const position = order.indexOf(key)
+    return position >= 0 && position <= BILI_SHELF_AFTER
+  }
+  let index = 0
+  blocks.forEach((block, position) => {
+    if (block.key.split('+').some(beforeShelf)) index = position + 1
+  })
+  return [...blocks.slice(0, index), { key: BILI_SHELF_BLOCK, biliShelf: true }, ...blocks.slice(index)]
+}
+
+/** 失败不展示、又没有旧内容可显示的分区连同标题一起不渲染 */
+export function isHomeSectionHidden(section: HomeSectionState): boolean {
+  return section.hidden === true && section.songs.length === 0 && section.playlists.length === 0
 }
 
 type JsonRecord = Record<string, unknown>
@@ -71,7 +99,8 @@ function artists(value: unknown): string[] {
   return Array.isArray(value) ? value.map(item => text(record(item)?.name)).filter(Boolean) : []
 }
 
-function parseSong(value: unknown): TrackInfo | null {
+/** 网易云歌曲对象（song/detail、推荐、心动模式同构）→ 曲目 */
+export function parseNeteaseSong(value: unknown): TrackInfo | null {
   const container = record(value)
   const song = record(container?.song) ?? container
   if (!song) return null
@@ -120,7 +149,7 @@ export function normalizeHomeSection(raw: unknown, kind: HomeSectionKind): Pick<
   const data = record(root.data)
   if (kind === 'songs') {
     const songs = firstArray([data?.dailySongs, data?.songs, root.data, root.result, root.songs, record(root.playlist)?.tracks])
-    return { songs: uniqueItems(songs, parseSong), playlists: [] }
+    return { songs: uniqueItems(songs, parseNeteaseSong), playlists: [] }
   }
   const playlists = firstArray([root.result, root.recommend, root.playlists, data?.playlists, data?.list])
   return { songs: [], playlists: uniqueItems(playlists, parsePlaylist) }

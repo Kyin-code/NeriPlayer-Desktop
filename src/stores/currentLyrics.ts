@@ -6,6 +6,9 @@ import { computed, ref, shallowRef, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { usePlayerStore, type LyricLine, type TrackInfo } from '@/stores/player'
 import { useSettingsStore } from '@/stores/settings'
+import { biliSubtitlePreferences, biliSubtitleTarget } from '@/modules/lyrics/biliSubtitle'
+import { isGuessedLyricSource, rememberAutoSearchTitle } from '@/modules/lyrics/autoLyricConfirm'
+import { biliSubtitleRevision, loadBiliSubtitleLyrics, type BiliSubtitleLyrics } from '@/modules/lyrics/biliSubtitleLoader'
 import { getCachedLyrics, saveCachedLyrics } from '@/modules/lyrics/lyricsCache'
 import { hasWordTimedLyrics, loadLyricsSingleFlight } from '@/modules/lyrics/lyricsRequest'
 import {
@@ -45,16 +48,28 @@ export const useCurrentLyricsStore = defineStore('currentLyrics', () => {
   const settings = useSettingsStore()
   const lines = shallowRef<LyricLine[]>([])
   const loading = ref(false)
+  const subtitle = shallowRef<BiliSubtitleLyrics | null>(null)
+  /** 当前歌词是按歌名自动搜来的（含缓存的自动结果），而不是同步、本地、编辑或字幕；界面据此请用户核对 */
+  const autoMatched = ref(false)
   let consumers = 0
   let request = 0
   /** 已经按哪首歌、哪套歌词设置取过；没有界面时换歌只清空，下次 acquire 再取 */
   let loadedKey: string | null = null
 
+  /** Persist nonempty music lyrics; the cache layer excludes session-bound CC subtitles. */
   function cache(track: TrackInfo | null | undefined, value: LyricLine[]) {
     if (!track || value.length === 0) return
     void saveCachedLyrics(track, value).catch(error => log.warn('lyrics not cached:', summarizeLogError(error)))
   }
 
+  /** Use playback's matching download before the queue URL when looking for Bilibili sidecars. */
+  function localAudioPath(track: TrackInfo | null | undefined): string | null {
+    if (!track || !biliSubtitleTarget(track)) return null
+    const path = player.downloadedTrackForPlayback(track)?.filePath || track.audioUrl
+    return path && !/^https?:\/\//i.test(path) ? path : null
+  }
+
+  /** Identify the playback entry and subtitle preferences whose results are currently valid. */
   function loadKey(): string {
     const track = player.currentTrack
     return [
@@ -62,20 +77,21 @@ export const useCurrentLyricsStore = defineStore('currentLyrics', () => {
       track?.id ?? '',
       settings.defaultLyricSource,
       settings.preferWordTimedLyrics,
+      localAudioPath(track) ?? '',
+      track && biliSubtitleTarget(track) ? JSON.stringify([biliSubtitleTarget(track), biliSubtitlePreferences(settings), biliSubtitleRevision.value]) : '',
     ].join('|')
   }
 
-  // 同步载荷里的歌词：null 表示没有本地覆盖（可在线取）；[] 表示有意清空或解析失败
-  async function materializeSynced(track: TrackInfo): Promise<LyricLine[] | null> {
+  /** 同步载荷中的歌词：null 允许在线获取；空数组表示有意清空或解析失败。 */
+  async function materializeSynced(track: TrackInfo, id: number): Promise<LyricLine[] | null> {
     try {
+      // 原文不在解析时清洗：宣传语要留到副轨对齐时认出自己的译文和音译，署名由 displayLines 在对齐后统一过滤
       const synced = await materializeStoredLyrics(
         track.syncPayload,
-        async (content, part) => mapBackendLyrics(await invoke<any[]>('parse_lrc_content', part === 'original'
-          ? { content, title: track.title, artist: track.artist }
-          : { content })),
+        async content => mapBackendLyrics(await invoke<unknown>('parse_lrc_content', { content })),
         error => log.warn('stored translation or romanization not parsed:', summarizeLogError(error)),
       )
-      if (synced?.length) rememberLyricSource(track, readSyncedLyricSource(track.syncPayload))
+      if (synced?.length && id === request) rememberLyricSource(track, readSyncedLyricSource(track.syncPayload))
       return synced
     } catch (error) {
       log.warn('synced lyrics not materialized:', summarizeLogError(error))
@@ -85,6 +101,7 @@ export const useCurrentLyricsStore = defineStore('currentLyrics', () => {
 
   /** 缺逐字时间轴时后台换上 AMLL TTML / 酷狗的逐字版本；期间歌词被编辑或换歌就作废 */
   function upgradeWordTimed(track: TrackInfo, id: number) {
+    if (lyricSourceOf(track) === 'bilibili_cc') return
     const baseline = lines.value
     if (!settings.preferWordTimedLyrics || !getPlaybackSourceKind(track) || hasWordTimedLyrics(baseline)) return
     if (resolveStoredLyricStateFromPayload(track.syncPayload).kind !== 'absent') return
@@ -118,6 +135,7 @@ export const useCurrentLyricsStore = defineStore('currentLyrics', () => {
   function backfillSecondaryLyrics(requestedTrack: TrackInfo, id: number) {
     const track = player.currentTrack
     if (!track || id !== request || !sameSong(track, requestedTrack)) return
+    if (lyricSourceOf(track) === 'bilibili_cc') return
     if (normalizeLyricSource(lyricSourceOf(track)) === 'kugou') {
       const needs = kugouSecondaryLyricNeeds(lines.value, track.syncPayload, lyricSourceOf(track))
       if (!needs.translation && !needs.romanization) return
@@ -142,7 +160,7 @@ export const useCurrentLyricsStore = defineStore('currentLyrics', () => {
     const songId = resolveKnownNeteaseLyricSongId(track)
     void fetchNeteaseRomanization(track, songId).then(async (text) => {
       if (!text || !stillWanted()) return
-      const roman = mapBackendLyrics(await invoke<any[]>('parse_lrc_content', { content: text }))
+      const roman = mapBackendLyrics(await invoke<unknown>('parse_lrc_content', { content: text }))
       if (!stillWanted()) return
       const merged = mergeParsedLyricsWithRomanization(lines.value, roman)
       if (!merged.some(line => line.roman)) return
@@ -151,24 +169,28 @@ export const useCurrentLyricsStore = defineStore('currentLyrics', () => {
     }).catch(error => log.warn('netease romanization backfill unavailable:', summarizeLogError(error)))
   }
 
+  /** Replace old lyrics immediately, then apply saved/local, preferred, CC and music fallbacks in order. */
   async function load() {
     const id = ++request
     loadedKey = loadKey()
     const track = player.hasPlaybackSession ? player.currentTrack : null
     // 换曲瞬间立即撤下旧词：旧词挂着时歌词视图会把归零的进度当成大幅回跳
     lines.value = []
+    subtitle.value = null
+    autoMatched.value = false
     if (!track) {
       loading.value = false
       return
     }
 
-    const cached = await getCachedLyrics(track)
+    if (lyricSourceOf(track) === 'bilibili_cc') rememberLyricSource(track, null)
+    const cached = await getCachedLyrics(track, () => id === request)
     if (id !== request) return
     lines.value = cached || []
     loading.value = true
     try {
       // 同步歌词最优先（Android 匹配的歌词经云同步落在 syncPayload，必须压过本地旧缓存）
-      const synced = await materializeSynced(track)
+      const synced = await materializeSynced(track, id)
       if (id !== request) return
       if (synced !== null) {
         lines.value = synced
@@ -179,14 +201,36 @@ export const useCurrentLyricsStore = defineStore('currentLyrics', () => {
         return
       }
 
+      const cachedSource = cached?.length ? (lyricSourceOf(track) ?? '').toLowerCase().replace(/_/g, '') : null
+      if (cachedSource === 'localedit') return
+
+      // Downloaded Bilibili tracks can have edited sidecars; read them before online subtitles.
+      const audioPath = localAudioPath(track)
+      if (audioPath) {
+        const local = mapBackendLyrics(await invoke<unknown>('load_local_lyrics', { audioPath }).catch(() => []))
+        if (id !== request) return
+        if (local.length) {
+          rememberLyricSource(track, 'local')
+          lines.value = local
+          return
+        }
+      }
+      if (cachedSource === 'local') return
+
       // 设了默认歌词源时先按它匹配（Android tryGetPreferredLyricSourceResult），缓存已是该来源就直接用
       const preferredSource = preferredLyricMatchSource(getPlaybackSourceKind(track), settings.defaultLyricSource)
-      if (preferredSource && !(cached?.length && normalizeLyricSource(lyricSourceOf(track)) === preferredSource)) {
+      if (preferredSource) {
+        if (cached?.length && normalizeLyricSource(lyricSourceOf(track)) === preferredSource) {
+          backfillSecondaryLyrics(track, id)
+          return
+        }
         const preferred = await fetchPreferredSourceLyrics(track, preferredSource, settings.preferWordTimedLyrics)
           .catch(error => { log.warn('preferred lyric source unavailable:', summarizeLogError(error)); return null })
         if (id !== request) return
-        if (preferred) {
+        if (preferred?.lines.length) {
+          // 默认歌词源只收歌名、歌手、时长都对得上的高置信度结果，不必再请用户核对
           rememberLyricSource(track, preferred.source)
+          rememberAutoSearchTitle(track.id, null)
           lines.value = preferred.lines
           cache(track, preferred.lines)
           backfillSecondaryLyrics(track, id)
@@ -194,27 +238,39 @@ export const useCurrentLyricsStore = defineStore('currentLyrics', () => {
         }
       }
 
+      const cc = await loadBiliSubtitleLyrics(track, biliSubtitlePreferences(settings))
+        .catch(error => { log.warn('Bilibili subtitles unavailable:', summarizeLogError(error)); return null })
+      if (id !== request) return
+      if (cc?.lines.length) {
+        rememberLyricSource(track, cc.source)
+        subtitle.value = cc
+        lines.value = cc.lines
+        return
+      }
+
       if (cached?.length) {
+        autoMatched.value = isGuessedLyricSource(lyricSourceOf(track))
         if (!preferredSource) upgradeWordTimed(track, id)
         backfillSecondaryLyrics(track, id)
         return
       }
 
-      const fetched = await loadLyricsSingleFlight(track, async () => {
-        const result = await fetchAutomaticLyrics(track, getPlaybackSourceKind(track), settings.preferWordTimedLyrics)
-        if (result.lines.length > 0) {
-          rememberLyricSource(track, result.source)
-          cache(track, result.lines)
-        }
-        return result
-      })
+      // 自动取词随逐词偏好变化（YouTube 曲目的跨平台匹配、B 站先取 AMLL），偏好写进在途请求的键
+      const preferWordTimed = settings.preferWordTimedLyrics
+      const fetched = await loadLyricsSingleFlight(track, () =>
+        fetchAutomaticLyrics(track, getPlaybackSourceKind(track), preferWordTimed), 'baseline', { preferWordTimed })
       if (id !== request) return
+      rememberLyricSource(track, fetched.source)
+      rememberAutoSearchTitle(track.id, fetched.searchTitle ?? null)
       lines.value = fetched.lines
+      // fetch_lyrics 会先读音频旁的歌词文件，YouTube 曲目还有视频自带歌词，这些都不用核对
+      autoMatched.value = fetched.lines.length > 0 && isGuessedLyricSource(fetched.source)
+      cache(track, fetched.lines)
       upgradeWordTimed(track, id)
       backfillSecondaryLyrics(track, id)
     } catch (error) {
       log.error('lyrics not loaded:', { trackId: track.id, error: summarizeLogError(error) })
-      const restored = await getCachedLyrics(track)
+      const restored = await getCachedLyrics(track, () => id === request)
       if (id === request) lines.value = restored || cached || []
     } finally {
       if (id === request) loading.value = false
@@ -230,6 +286,8 @@ export const useCurrentLyricsStore = defineStore('currentLyrics', () => {
     request++
     loadedKey = null
     lines.value = []
+    subtitle.value = null
+    autoMatched.value = false
     loading.value = false
   })
 
@@ -260,8 +318,10 @@ export const useCurrentLyricsStore = defineStore('currentLyrics', () => {
     loadedKey = loadKey()
     loading.value = false
     lines.value = next
+    subtitle.value = null
+    autoMatched.value = false
   }
 
-  const displayLines = computed(() => filterLyricCreditMetadataLines(lines.value, player.currentTrack))
-  return { lines: displayLines, loading, acquire, replace }
+  const displayLines = computed(() => subtitle.value ? lines.value : filterLyricCreditMetadataLines(lines.value, player.currentTrack))
+  return { lines: displayLines, loading, subtitle, autoMatched, acquire, replace }
 })

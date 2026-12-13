@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { invoke } from '@tauri-apps/api/core'
 import { normalizeTrack, usePlayerStore, type TrackInfo } from '@/stores/player'
+import { useBiliVideoPartsStore } from '@/stores/biliVideoParts'
 import BilibiliCoverImage from '@/components/BilibiliCoverImage.vue'
 import ContextMenu from '@/components/ui/ContextMenu.vue'
 import LocateTrackFab from '@/components/LocateTrackFab.vue'
@@ -16,6 +17,7 @@ import {
   type ContextMenuActionItem,
   type ContextMenuItem,
 } from '@/utils/contextMenu'
+import { asArray, dig } from '@/utils/json'
 import { createLogger } from '@/utils/logger'
 import { formatTrackDuration as formatDuration } from '@/utils/timeFormat'
 
@@ -24,6 +26,7 @@ const log = createLogger('favorite-playlist-view')
 const route = useRoute()
 const router = useRouter()
 const player = usePlayerStore()
+const biliParts = useBiliVideoPartsStore()
 const { onTrackClick, onTrackDoubleClick } = useTrackActivation()
 const { t } = useI18n()
 
@@ -49,20 +52,20 @@ async function load() {
   loading.value = true
   loadFailed.value = false
   try {
-    const raw = await invoke<any[]>('list_favorite_playlists')
-    const found = (raw || []).find((item: any) => String(item?.id ?? '') === favoriteId.value)
+    const raw = await invoke<unknown>('list_favorite_playlists')
+    const found = asArray(raw).find(item => String(dig(item, 'id') ?? '') === favoriteId.value)
     if (!found) {
       tracks.value = []
       return
     }
-    name.value = found.name ?? ''
-    source.value = found.source ?? ''
-    coverUrl.value = found.coverUrl ?? found.cover_url ?? ''
+    name.value = String(dig(found, 'name') ?? '')
+    source.value = String(dig(found, 'source') ?? '')
+    coverUrl.value = String(dig(found, 'coverUrl') ?? dig(found, 'cover_url') ?? '')
     // 收藏项的曲目随同步数据一起落地，这里不需要再打平台接口，
     // 断网或平台接口异常时也能正常打开
     // tracks 由后端从同步内部模型转换而来 (id/title/coverUrl 可直接播放), songs 是原始同步数据
-    tracks.value = (found.tracks || found.songs || [])
-      .map(normalizeTrack)
+    tracks.value = asArray(dig(found, 'tracks') || dig(found, 'songs'))
+      .map(item => normalizeTrack(item))
       .filter((track: TrackInfo) => !!track.id && !!track.title)
   } catch (e) {
     log.error('load favorite playlist failed:', e)
@@ -74,15 +77,19 @@ async function load() {
 }
 
 function playAll() {
-  if (tracks.value.length) player.playAll(tracks.value)
+  if (tracks.value.length) player.playAll(tracks.value.map(track => ({ ...track })))
 }
 
 function shufflePlay() {
-  if (tracks.value.length) player.shufflePlay(tracks.value)
+  if (tracks.value.length) player.shufflePlay(tracks.value.map(track => ({ ...track })))
 }
 
 function playTrack(index: number) {
-  player.playAll(tracks.value, tracks.value[index]?.id)
+  const playlistTracks = tracks.value
+  const track = playlistTracks[index]
+  if (!track) return
+  // 播放解析会在队列里记录实际播出的 CID
+  void biliParts.request(track, () => player.playAll(playlistTracks.map(item => ({ ...item })), track.id, track.playlistKey))
 }
 
 // 行上右键：光标处弹出（对齐其它列表页）
@@ -114,10 +121,10 @@ function handleTrackMenuClick(item: ContextMenuActionItem) {
   if (!track) return
   switch (item.id) {
     case 'play-next':
-      player.addToQueueNext(track)
+      player.addToQueueNext({ ...track })
       break
     case 'add-to-queue':
-      player.addToQueueEnd(track)
+      player.addToQueueEnd({ ...track })
       break
     case 'download':
       void downloadFromMenu()
@@ -148,7 +155,7 @@ onMounted(load)
 
 <template>
   <div ref="viewRef" class="detail-view" @scroll="onTrackListScroll">
-    <div class="detail-header">
+    <div class="detail-header" data-tauri-drag-region>
       <button class="back-btn" @click="router.back()">
         <span class="material-symbols-rounded">arrow_back</span>
       </button>
@@ -257,7 +264,7 @@ onMounted(load)
   display: flex;
   align-items: center;
   gap: 6px;
-  font-size: 13px;
+  font-size: var(--fs-13);
   color: var(--md-on-surface-variant);
   margin-bottom: 16px;
 
@@ -278,7 +285,7 @@ onMounted(load)
   height: 40px;
   padding: 0 20px;
   border-radius: var(--radius-full);
-  font-size: 14px;
+  font-size: var(--fs-14);
   font-weight: 500;
   transition:
     background var(--duration-short) var(--easing-standard, ease),
@@ -311,7 +318,7 @@ onMounted(load)
   color: var(--md-on-surface-variant);
 
   .material-symbols-rounded { font-size: 44px; opacity: 0.4; }
-  p { font-size: 14px; opacity: 0.7; }
+  p { font-size: var(--fs-14); opacity: 0.7; }
 }
 
 .spinning { animation: fav-spin 1s linear infinite; }

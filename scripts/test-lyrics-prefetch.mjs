@@ -27,22 +27,26 @@ const hasWordTimedLyrics = lines => lines.some(line => line.words.some(word => w
 // 共享的自动取词：B 站开逐字优先先试逐字，没有才走后端瀑布；平台 ID 从曲目 ID 里拆
 const invocations = []
 let wordTimedResult = { source: 'amll_ttml', lines: timed }
+let fetchLyricsResult = () => ({ source: 'netease', lines: plain })
 const fetchModule = await loadModule('../src/modules/lyrics/lyricsFetch.ts', {
   '@tauri-apps/api/core': { invoke: async (command, args) => {
     invocations.push([command, args])
     if (command === 'fetch_word_timed_lyrics') return wordTimedResult
-    if (command === 'fetch_lyrics') return { source: 'netease', lines: plain }
+    if (command === 'fetch_lyrics') return fetchLyricsResult(args)
     return null
   } },
   './lyricsFormat': { mapBackendLyrics: lines => lines, toEditableRomanizationText: () => '' },
   './lyricMatch': { defaultLyricMatchKeyword: () => '', matchLyrics: async () => [] },
   './lyricsRequest': { hasWordTimedLyrics },
+  './lyricSearchTitle': await loadModule('../src/modules/lyrics/lyricSearchTitle.ts', {}),
+  './autoLyricConfirm': await loadModule('../src/modules/lyrics/autoLyricConfirm.ts', { vue: { reactive: value => value } }),
 })
 const { fetchAutomaticLyrics, fetchLyricsArgsFor } = fetchModule
 
 assert.deepEqual(fetchLyricsArgsFor({ id: 'netease:42', title: 'T', artist: 'A', durationMs: 183_900 }), {
-  title: 'T', artist: 'A', durationSecs: 183, audioPath: null, neteaseId: 42, qqSongMid: null, youtubeVideoId: null,
+  title: 'T', artist: 'A', durationSecs: 183, audioPath: null, neteaseId: 42, qqSongMid: null, youtubeVideoId: null, album: null,
 })
+assert.equal(fetchLyricsArgsFor({ id: 'youtube:v1', title: 'T', artist: 'A', album: 'Album' }).album, 'Album')
 assert.equal(fetchLyricsArgsFor({ id: 'qq:003abc', title: 'T', artist: 'A' }).qqSongMid, '003abc')
 assert.equal(fetchLyricsArgsFor({ id: 'youtube:dQw4w9', title: 'T', artist: 'A' }).youtubeVideoId, 'dQw4w9')
 assert.equal(fetchLyricsArgsFor({ id: 'netease:abc', title: 'T', artist: 'A' }).neteaseId, null, 'non-numeric NetEase ids must not become NaN')
@@ -58,13 +62,34 @@ invocations.length = 0
 await fetchAutomaticLyrics({ id: 'netease:7', title: 'T', artist: 'A' }, 'netease', true)
 assert.deepEqual(invocations.map(([command]) => command), ['fetch_lyrics'], 'only Bilibili tries word-timed lyrics first')
 
+// #53：视频标题里书名号内的歌名优先搜，搜不到再用原标题；带平台 ID 的曲目不提取
+const quotedVideo = { id: 'bilibili:BV2', title: '【洛天依】《歌行四方》PV', artist: 'UP', durationMs: 60_000 }
+invocations.length = 0
+assert.equal((await fetchAutomaticLyrics(quotedVideo, 'bilibili', false)).source, 'netease')
+assert.deepEqual(invocations.map(([, args]) => args.title), ['歌行四方'], 'extracted title hit skips the original title')
+invocations.length = 0
+fetchLyricsResult = args => args.title === quotedVideo.title ? { source: 'qq', lines: plain } : { lines: [] }
+assert.equal((await fetchAutomaticLyrics(quotedVideo, 'bilibili', false)).source, 'qq')
+assert.deepEqual(invocations.map(([, args]) => args.title), ['歌行四方', quotedVideo.title], 'original title remains the fallback query')
+invocations.length = 0
+fetchLyricsResult = () => ({ lines: [] })
+assert.deepEqual(await fetchAutomaticLyrics(quotedVideo, 'bilibili', false), { source: null, lines: [], searchTitle: null })
+invocations.length = 0
+await fetchAutomaticLyrics({ id: 'netease:8', title: '凉凉《三生三世》', artist: 'A' }, 'netease', false)
+assert.deepEqual(invocations.map(([, args]) => args.title), ['凉凉《三生三世》'], 'platform ids keep the official title')
+fetchLyricsResult = () => ({ source: 'netease', lines: plain })
+
 // 预取判定顺序与正在播放页一致
 function prefetchRuntime(state = {}) {
   const calls = []
+  const flights = []
   const sources = new Map(Object.entries(state.sources ?? {}))
+  const searchTitles = new Map()
   const deps = {
+    './autoLyricConfirm': { rememberAutoSearchTitle: (id, title) => { searchTitles.set(id, title) } },
+    './biliSubtitleLoader': { biliSubtitleRevision: { value: 0 }, loadBiliSubtitleLyrics: async () => ({ lines: [] }) },
     './lyricsCache': {
-      getCachedLyrics: async () => { calls.push('cache-read'); return state.cached ?? null },
+      readCachedLyrics: async track => { calls.push('cache-read'); return state.cached ? { lines: state.cached, source: sources.get(track.id) ?? null } : null },
       saveCachedLyrics: async (_, lines, source) => { calls.push(['cache-write', source, lines.length]) },
     },
     './lyricsFetch': {
@@ -74,13 +99,13 @@ function prefetchRuntime(state = {}) {
     },
     './lyricsFormat': { resolveStoredLyricStateFromPayload: payload => ({ kind: payload?.kind ?? 'absent' }) },
     './lyricOffset': { normalizeLyricSource: value => value ?? null },
-    './lyricsRequest': { loadLyricsSingleFlight: (_, loader) => loader() },
+    './lyricsRequest': { loadLyricsSingleFlight: (_, loader, mode, settings) => { flights.push([mode, settings]); return loader() } },
     './lyricSource': {
       lyricSourceOf: track => sources.get(track.id) ?? null,
       rememberLyricSource: (track, source) => { calls.push(['remember', source]); sources.set(track.id, source) },
     },
   }
-  return { calls, deps }
+  return { calls, flights, deps, searchTitles }
 }
 const options = (defaultLyricSource = 'automatic') => ({ playbackSource: 'netease', defaultLyricSource, preferWordTimed: true })
 const track = { id: 'netease:1', source: 'netease', title: 'T', artist: 'A', durationMs: 60_000 }
@@ -103,7 +128,30 @@ const track = { id: 'netease:1', source: 'netease', title: 'T', artist: 'A', dur
   const r = prefetchRuntime()
   const { prefetchTrackLyrics } = await loadModule('../src/modules/lyrics/lyricsPrefetch.ts', r.deps)
   assert.equal(await prefetchTrackLyrics(track, options()), 'fetched')
-  assert.deepEqual(r.calls, ['cache-read', 'automatic', ['remember', 'netease'], ['cache-write', 'netease', 1]])
+  assert.deepEqual(r.calls, ['cache-read', 'automatic', ['cache-write', 'netease', 1]])
+}
+{
+  // 预取和正在播放页按同一个逐词偏好合并在途的自动取词
+  const r = prefetchRuntime()
+  const { prefetchTrackLyrics } = await loadModule('../src/modules/lyrics/lyricsPrefetch.ts', r.deps)
+  await prefetchTrackLyrics(track, options())
+  await prefetchTrackLyrics(track, { ...options(), preferWordTimed: false })
+  assert.deepEqual(r.flights, [['baseline', { preferWordTimed: true }], ['baseline', { preferWordTimed: false }]])
+}
+{
+  // 搜索歌名与歌词一起在有效性检查之后才记下，过期的预取不能改掉它
+  const automatic = { source: 'netease', lines: plain, searchTitle: '歌行四方' }
+  const r = prefetchRuntime({ automatic })
+  const { prefetchTrackLyrics } = await loadModule('../src/modules/lyrics/lyricsPrefetch.ts', r.deps)
+  assert.equal(await prefetchTrackLyrics(track, options()), 'fetched')
+  assert.equal(r.searchTitles.get(track.id), '歌行四方')
+
+  let current = true
+  const stale = prefetchRuntime()
+  stale.deps['./lyricsFetch'].fetchAutomaticLyrics = async () => { current = false; return automatic }
+  const superseded = await loadModule('../src/modules/lyrics/lyricsPrefetch.ts', stale.deps)
+  assert.equal(await superseded.prefetchTrackLyrics(track, { ...options(), isCurrent: () => current }), 'skipped')
+  assert.ok(!stale.searchTitles.has(track.id), 'a superseded prefetch must not publish its search title')
 }
 {
   const r = prefetchRuntime({ automatic: { source: null, lines: [] } })
@@ -116,7 +164,7 @@ const track = { id: 'netease:1', source: 'netease', title: 'T', artist: 'A', dur
   const r = prefetchRuntime({ cached: plain, sources: { 'netease:1': 'netease' }, preferred: { source: 'kugou', lines: timed } })
   const { prefetchTrackLyrics } = await loadModule('../src/modules/lyrics/lyricsPrefetch.ts', r.deps)
   assert.equal(await prefetchTrackLyrics(track, options('kugou')), 'fetched')
-  assert.deepEqual(r.calls, ['cache-read', ['preferred', 'kugou'], ['remember', 'kugou'], ['cache-write', 'kugou', 1]])
+  assert.deepEqual(r.calls, ['cache-read', ['preferred', 'kugou'], ['cache-write', 'kugou', 1]])
 }
 {
   // 默认歌词源没匹配上时保留已有缓存，不再走自动取词

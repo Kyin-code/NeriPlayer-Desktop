@@ -7,11 +7,14 @@ import { useRoute, useRouter } from 'vue-router'
 import { usePlayerStore, displayAlbum } from '@/stores/player'
 import { usePlaybackStatsStore } from '@/stores/playbackStats'
 import { installGlobalShortcuts, type ShortcutActions } from '@/modules/shortcuts/globalShortcuts'
-import { applySystemShortcuts, clearSystemShortcuts } from '@/modules/shortcuts/systemShortcuts'
-import { detectPlatform } from '@/modules/shortcuts/platform'
+import { applySystemShortcuts, clearSystemShortcuts, listenGlobalMouseShortcuts } from '@/modules/shortcuts/systemShortcuts'
+import { detectPlatform } from '@/utils/platform'
 import { shortcutRecording } from '@/modules/shortcuts/recording'
-import { closeDesktopLyricsWindow, desktopLyricsOpen, installDesktopLyricsBridge, openDesktopLyricsWindow } from '@/modules/desktopLyrics/bridge'
-import { installTrayBridge, quitApp } from '@/modules/tray/bridge'
+import { closeDesktopLyricsWindow, desktopLyricsOpen, openDesktopLyricsWindow } from '@/modules/desktopLyrics/bridge'
+import { installDesktopLyricsBridge } from '@/integrations/desktopLyrics'
+import { installTrayBridge, quitApp } from '@/integrations/tray'
+import { installPlatformPlayHistorySync } from '@/integrations/platformPlayHistory'
+import { closeHidesToTray } from '@/integrations/closeBehavior'
 import { syncFrequencyDelayMs, useSyncStore } from '@/stores/sync'
 import { useAuthStore } from '@/stores/auth'
 import { useRecommendStore } from '@/stores/recommend'
@@ -25,20 +28,25 @@ import { HISTORY_CHANGED_EVENT } from '@/stores/history'
 import { useLikedSongsStore } from '@/stores/likedSongs'
 import { useDownloadStore } from '@/stores/download'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
-import { invoke } from '@tauri-apps/api/core'
-import { convertFileSrc } from '@tauri-apps/api/core'
+import { convertFileSrc, invoke, isTauri } from '@tauri-apps/api/core'
 import { getCurrentWindow } from '@tauri-apps/api/window'
-import AppBackgroundImage from '@/components/AppBackgroundImage.vue'
+import AppBackgroundImage from '@/components/background/AppBackgroundImage.vue'
 import MiniPlayer from '@/components/MiniPlayer.vue'
 import NowPlaying from '@/components/NowPlaying.vue'
 import SideNav from '@/components/SideNav.vue'
 import AppToast from '@/components/AppToast.vue'
-import BiliVideoPartsDialog from '@/components/BiliVideoPartsDialog.vue'
+import BiliVideoPartsDialog from '@/components/bilibili/BiliVideoPartsDialog.vue'
+import UpdateDialog from '@/components/UpdateDialog.vue'
+import GraphicsCompatNotice from '@/components/graphics/GraphicsCompatNotice.vue'
+import { useUpdateStore } from '@/stores/update'
 import TitleBar from '@/components/TitleBar.vue'
 import i18n, { setLocale } from '@/i18n'
 import { useToastStore } from '@/stores/toast'
 import { applyTheme } from '@/utils/theme'
-import { applyThemeColor } from '@/utils/themeColor'
+import { applyThemeColor, setBackgroundTint } from '@/utils/themeColor'
+import { applyTextScale } from '@/modules/settings/textScale'
+import { installHistoryNavigation } from '@/integrations/historyNavigation'
+import { installScrolledState } from '@/integrations/scrolledState'
 import { getTrackCoverUrl } from '@/utils/trackCover'
 import { applyDynamicColorFromCover, applyDynamicColorFromSeed, clearDynamicColor, resolveSystemAccentSeed } from '@/utils/colorExtractor'
 import { createLogger } from '@/utils/logger'
@@ -80,6 +88,9 @@ const isNowPlayingOpen = ref(false)
 // 静音前的音量，取消静音时还原
 let volumeBeforeMute = 0.5
 let uninstallShortcuts: (() => void) | null = null
+let uninstallGlobalMouseShortcuts: (() => void) | null = null
+let uninstallHistoryNavigation: (() => void) | null = null
+let uninstallScrolledState: (() => void) | null = null
 let stopSystemShortcuts: (() => void) | null = null
 let uninstallDesktopLyrics: (() => void) | null = null
 const contentRef = ref<HTMLElement | null>(null)
@@ -141,42 +152,6 @@ function scheduleNowPlayingMotionCleanup(delay = nvidiaCompat.value ? 0 : 520) {
   }, delay)
 }
 
-function setFlipStyle(snapshot: CoverSnapshot) {
-  flipOverlayStyle.value = {
-    left: `${snapshot.rect.left}px`,
-    top: `${snapshot.rect.top}px`,
-    width: `${snapshot.rect.width}px`,
-    height: `${snapshot.rect.height}px`,
-    borderRadius: snapshot.borderRadius,
-  }
-}
-
-function runFlipTransition(from: CoverSnapshot, to: CoverSnapshot, mode: 'opening' | 'closing') {
-  cancelFlipAnimation()
-  flipTransitionMode.value = mode
-  flipOverlay.value = from
-  setFlipStyle(from)
-  isFlipAnimating.value = true
-
-  flipAnimationFrame = requestAnimationFrame(() => {
-    flipAnimationFrame = requestAnimationFrame(() => {
-      flipOverlay.value = { ...to, src: from.src || to.src }
-      flipOverlayStyle.value = {
-        left: `${to.rect.left}px`,
-        top: `${to.rect.top}px`,
-        width: `${to.rect.width}px`,
-        height: `${to.rect.height}px`,
-        borderRadius: to.borderRadius,
-      }
-    })
-  })
-
-  flipCleanupTimer = window.setTimeout(() => {
-    flipCleanupTimer = null
-    resetFlipState()
-  }, mode === 'opening' ? 420 : 520)
-}
-
 async function openNowPlaying() {
   if (!hasMiniPlayer.value) return
   // 动画进行中允许打断，避免连点卡住
@@ -206,7 +181,7 @@ onErrorCaptured((error, instance) => {
   isNowPlayingOpen.value = false
   nowPlayingMotionState.value = null
   nowPlayingBoundaryKey.value++
-  useToastStore().error((i18n.global as any).t('player.now_playing_failed'))
+  useToastStore().error(i18n.global.t('player.now_playing_failed'))
   return false
 })
 
@@ -276,6 +251,7 @@ let unlistenPlaylistChanged: UnlistenFn | null = null
 let unlistenPlaylistUsage: UnlistenFn | null = null
 let unlistenCloseRequested: UnlistenFn | null = null
 let uninstallTray: (() => void) | null = null
+let uninstallPlayHistorySync: (() => void) | null = null
 
 function handleBeforeUnload() {
   void player.flushPlayerState()
@@ -297,7 +273,7 @@ async function handleCloseRequested(event: { preventDefault: () => void }) {
   if (closeFlushing) return
   closeFlushing = true
   try {
-    if (settingsStore.closeToTray) await flushBeforeExit()
+    if (await closeHidesToTray(settingsStore.closeToTray)) await flushBeforeExit()
     else await quitApp(flushBeforeExit)
   } catch {
     // 落盘失败不阻塞
@@ -447,6 +423,8 @@ watch(
 )
 
 // 启动时初始化：加载同步配置 + 检查登录状态 + 自动同步
+let updateCheckTimer: ReturnType<typeof setTimeout> | null = null
+
 onMounted(async () => {
   // NVIDIA + WebKitGTK 下整页 opacity/transform 过渡会触发大面积重绘并闪烁；
   // 后端确认是 NVIDIA 后加类，让 CSS 把路由切换降为瞬时切换（不动画整页）。
@@ -491,6 +469,12 @@ onMounted(async () => {
   const authStore = useAuthStore()
   window.addEventListener('beforeunload', handleBeforeUnload)
   window.addEventListener('pagehide', handleBeforeUnload)
+  // 播放统计和媒体键在首曲之前接入，托盘也可以启动刚恢复的队列
+  usePlaybackStatsStore().attach()
+  uninstallPlayHistorySync = installPlatformPlayHistorySync()
+  if (isTauri()) player.initEvents()
+  // 启动后稍等再检查更新，不和首屏加载、恢复播放抢网络
+  if (isTauri()) updateCheckTimer = setTimeout(() => void useUpdateStore().checkOnLaunch(), 8_000)
   try {
     unlistenCloseRequested = await getCurrentWindow().onCloseRequested(handleCloseRequested)
   } catch {
@@ -498,8 +482,6 @@ onMounted(async () => {
   }
 
   // Rust 配置是启动后的规范来源，本地影子只负责首屏快速显示
-  // 播放统计要在任何播放发生之前接上，否则首曲不计数
-  usePlaybackStatsStore().attach()
   const shortcutActions: ShortcutActions = {
     togglePlay: () => void player.togglePlayPause(),
     next: () => void player.next(),
@@ -535,18 +517,19 @@ onMounted(async () => {
         input?.focus()
         input?.select()
       })
-      // 已在探索页时直接聚焦，不能重新 push 把 ?q= 冲掉
-      if (router.currentRoute.value.name === 'explore') focusInput()
+      // 已在探索页 / 首页时直接聚焦页内搜索框，不能重新 push 把 ?q= 冲掉
+      const routeName = router.currentRoute.value.name
+      if ((routeName === 'explore' || routeName === 'home') && !isNowPlayingOpen.value) focusInput()
       else void router.push({ name: 'explore' }).then(focusInput)
     },
     toggleShuffle: () => player.toggleShuffle(),
     cycleRepeat: () => player.toggleRepeatMode(),
     toggleLike: () => {
-      if (player.currentTrack) void likedSongs.toggleTrack(player.currentTrack)
+      likedSongs.requestToggleTrack(player.currentTrack)
     },
     toggleDesktopLyrics: () => {
       const toggle = desktopLyricsOpen.value ? closeDesktopLyricsWindow() : openDesktopLyricsWindow()
-      void toggle.catch(() => useToastStore().error((i18n.global as any).t('player.desktop_lyrics_failed')))
+      void toggle.catch(() => useToastStore().error(i18n.global.t('player.desktop_lyrics_failed')))
     },
     showWindow: () => {
       const appWindow = getCurrentWindow()
@@ -557,7 +540,27 @@ onMounted(async () => {
       '.m3-dialog-overlay, .dialog-overlay, .context-menu-overlay, .atp-overlay, .lt-overlay, .queue-overlay, .comments-overlay, .notif-overlay, .debug-dialog-overlay',
     ) !== null,
   }
-  uninstallShortcuts = installGlobalShortcuts(shortcutActions, () => settingsStore.shortcutBindings)
+  uninstallShortcuts = installGlobalShortcuts(
+    shortcutActions,
+    () => settingsStore.shortcutBindings,
+    () => settingsStore.globalShortcutsEnabled,
+  )
+  uninstallGlobalMouseShortcuts = listenGlobalMouseShortcuts(
+    shortcutActions,
+    () => settingsStore.shortcutBindings,
+    () => settingsStore.globalShortcutsEnabled,
+  )
+  // 背景图模式下吸顶栏只在正文滚到它下面时才显示玻璃
+  if (contentRef.value) uninstallScrolledState = installScrolledState(contentRef.value)
+  // 鼠标侧键 / Alt+←→：后退时先收起播放页，再走路由历史。
+  // 必须在快捷键之后注册：按键或侧键绑了快捷键时由快捷键先 preventDefault 认领，历史导航据此让位
+  uninstallHistoryNavigation = installHistoryNavigation({
+    back: () => {
+      if (isNowPlayingOpen.value) void closeNowPlaying()
+      else router.back()
+    },
+    forward: () => { if (!isNowPlayingOpen.value) router.forward() },
+  })
   stopSystemShortcuts = watch(
     () => [settingsStore.shortcutBindings, settingsStore.globalShortcutsEnabled, shortcutRecording.value] as const,
     ([bindings, enabled, recording]) => void applySystemShortcuts(bindings, enabled && !recording, shortcutActions),
@@ -565,6 +568,14 @@ onMounted(async () => {
   )
 
   await settingsStore.hydrate()
+  // 背景偏色要先于强调色写入，首帧就用用户的偏色，不会先闪一次默认色调
+  setBackgroundTint({ tint: settingsStore.backgroundTint, strength: settingsStore.backgroundTintStrength }, false)
+  applyTextScale(settingsStore.textScale)
+  watch(() => settingsStore.textScale, value => applyTextScale(value))
+  watch(
+    () => [settingsStore.backgroundTint, settingsStore.backgroundTintStrength] as const,
+    ([tint, strength]) => setBackgroundTint({ tint, strength }),
+  )
   applyTheme(settingsStore.darkMode, false)
   applyThemeColor(settingsStore.themeColor, undefined, false)
   // 首屏在预设主题之后应用动态取色，避免被 applyThemeColor 覆盖
@@ -628,11 +639,18 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  if (updateCheckTimer) clearTimeout(updateCheckTimer)
   uninstallDesktopLyrics?.()
   uninstallDesktopLyrics = null
   void player.flushPlayerState()
   uninstallShortcuts?.()
   uninstallShortcuts = null
+  uninstallGlobalMouseShortcuts?.()
+  uninstallGlobalMouseShortcuts = null
+  uninstallHistoryNavigation?.()
+  uninstallHistoryNavigation = null
+  uninstallScrolledState?.()
+  uninstallScrolledState = null
   stopSystemShortcuts?.()
   stopSystemShortcuts = null
   void clearSystemShortcuts()
@@ -652,6 +670,8 @@ onUnmounted(() => {
   if (unlistenCloseRequested) unlistenCloseRequested()
   uninstallTray?.()
   uninstallTray = null
+  uninstallPlayHistorySync?.()
+  uninstallPlayHistorySync = null
 })
 </script>
 
@@ -672,6 +692,8 @@ onUnmounted(() => {
       :class="{ 'has-mini-player': hasMiniPlayer }"
       :inert="isNowPlayingOpen || undefined"
     >
+      <!-- 顶栏这一行的窗口拖动区：吸附在滚动区顶部，页面的吸顶栏会盖在它上面并自带拖动区 -->
+      <div class="content-drag-strip" data-tauri-drag-region aria-hidden="true" />
       <router-view v-slot="{ Component, route }">
         <transition name="fade" mode="out-in" @enter="restoreContentScroll">
           <keep-alive :include="['HomeView', 'ExploreView', 'LibraryView']">
@@ -680,6 +702,8 @@ onUnmounted(() => {
         </transition>
       </router-view>
     </main>
+
+    <div class="content-gutter-glass" aria-hidden="true" />
 
     <!-- 播放页开合时压暗底层：用独立遮罩而不是给页面设透明度，页面里的玻璃卡片
          （backdrop-filter）不会因祖先透明度变化失去背景采样而闪烁 -->
@@ -748,6 +772,8 @@ onUnmounted(() => {
 
     <AppToast />
     <BiliVideoPartsDialog />
+    <UpdateDialog />
+    <GraphicsCompatNotice />
   </div>
 </template>
 
@@ -758,7 +784,6 @@ onUnmounted(() => {
   height: 100%;
   overflow: hidden;
   position: relative;
-  padding-top: var(--titlebar-height, 36px); /* 让出顶栏高度（与 TitleBar / mac 红绿灯对齐） */
   isolation: isolate;
 }
 
@@ -769,6 +794,10 @@ onUnmounted(() => {
 
 .content {
   flex: 1;
+  min-width: 0;
+  /* 内容区也铺到窗口顶边：顶栏这一行留给页面自己的吸顶栏（返回、搜索），
+     没有吸顶栏的页面由 padding 让出这一行，再由 .content-drag-strip 提供拖动窗口的区域 */
+  padding-top: var(--titlebar-height, 36px);
   max-height: 100%;
   overflow-y: auto;
   overflow-x: hidden;
@@ -781,6 +810,28 @@ onUnmounted(() => {
     max-height: calc(100% - var(--mini-player-height, 76px));
     padding-bottom: 6px;
   }
+}
+
+.content-drag-strip {
+  position: sticky;
+  /* sticky 以 .content 的 padding 内沿为基准，上移一行才能贴住窗口顶边 */
+  top: calc(-1 * var(--titlebar-height, 36px));
+  z-index: 1;
+  height: var(--titlebar-height, 36px);
+  /* 不占布局：抵消 .content 的顶部 padding 正好落在顶栏这一行 */
+  margin-top: calc(-1 * var(--titlebar-height, 36px));
+  /* 没有自带吸顶栏的页面滚动时，内容从这一行下面经过；渐隐玻璃底由 global.scss 统一绘制 */
+}
+
+/* 滚动条那一列在滚动容器的内容区之外，顶栏画不到；在窗口层补一块同样的渐隐玻璃 */
+.content-gutter-glass {
+  position: absolute;
+  top: 0;
+  right: 0;
+  z-index: 3;
+  width: 10px;
+  height: var(--titlebar-height, 36px);
+  pointer-events: none;
 }
 
 .np-underlay-scrim {

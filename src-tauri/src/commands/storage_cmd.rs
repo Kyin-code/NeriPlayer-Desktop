@@ -1,4 +1,8 @@
-use crate::error::AppResult;
+use crate::settings::media_cache::{
+    self, ExistingCacheAction, MediaCacheLocation, RelocationReport,
+};
+use crate::settings::store;
+use neri_common::error::{AppError, AppResult};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
@@ -92,7 +96,9 @@ fn webview_data_paths(app_cache_dir: Option<&Path>) -> Vec<PathBuf> {
 fn is_download_staging_file(path: &Path) -> bool {
     path.extension()
         .and_then(|value| value.to_str())
-        .is_some_and(|extension| matches!(extension.to_ascii_lowercase().as_str(), "part" | "reserve"))
+        .is_some_and(|extension| {
+            matches!(extension.to_ascii_lowercase().as_str(), "part" | "reserve")
+        })
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -112,16 +118,16 @@ pub async fn get_storage_usage(
     let app_cache_dir = app.path().app_cache_dir().ok();
     let default_download_dir = app_data_dir.as_ref().map(|dir| dir.join("downloads"));
     let download_roots = download_roots(default_download_dir.as_deref(), download_dir.as_deref());
+    let media_root = media_cache::media_cache_root(&app);
 
-    let playback_cache = app_cache_dir.as_ref().map(|dir| dir.join("playback-audio"));
-    let image_cache = child_paths(
-        app_data_dir.as_deref(),
-        &["covers", "thumbnails"],
-    );
+    let playback_cache = media_root
+        .as_ref()
+        .map(|dir| dir.join(media_cache::PLAYBACK_AUDIO_DIR));
+    let image_cache = child_paths(app_data_dir.as_deref(), &["covers", "thumbnails"]);
     let image_cache = append_child_path(
         image_cache,
-        app_cache_dir.as_deref(),
-        "image_cache",
+        media_root.as_deref(),
+        media_cache::IMAGE_CACHE_DIR,
     );
     let download_staging = child_paths(app_data_dir.as_deref(), &["temp"]);
     let download_staging = append_child_path(
@@ -154,28 +160,38 @@ pub async fn get_storage_usage(
     }
 
     // 数据库内的缓存与下载索引按估算字节归属到各自条目，剩余部分才计入用户数据库
-    let user_database = crate::db::database_files(
-        &crate::db::user_data_dir().join(crate::db::DATABASE_FILE),
+    let user_database = neri_library::db::database_files(
+        &neri_library::db::user_data_dir().join(neri_library::db::DATABASE_FILE),
     );
-    let database_stats = user_database.iter().fold(FileStats::default(), |mut total, path| {
-        total += stats_for_path(path, &[]);
-        total
-    });
+    let database_stats = user_database
+        .iter()
+        .fold(FileStats::default(), |mut total, path| {
+            total += stats_for_path(path, &[]);
+            total
+        });
     let mut unattributed = database_stats.size_bytes;
     let mut attribute = |(bytes, records): (u64, u64)| {
         let bytes = bytes.min(unattributed);
         unattributed -= bytes;
         (bytes, records)
     };
-    let (detail_bytes, detail_records) =
-        attribute(database_usage(|connection| crate::db::cache::usage(connection, crate::db::cache::PLATFORM_DETAIL_BUCKET)));
-    let (lyrics_bytes, lyrics_records) =
-        attribute(database_usage(|connection| crate::db::cache::usage(connection, crate::db::cache::LYRICS_BUCKET)));
-    let (index_bytes, index_records) = attribute(database_usage(super::download_cmd::catalog::usage));
+    let (detail_bytes, detail_records) = attribute(database_usage(|connection| {
+        neri_library::db::cache::usage(connection, neri_library::db::cache::PLATFORM_DETAIL_BUCKET)
+    }));
+    let (lyrics_bytes, lyrics_records) = attribute(database_usage(|connection| {
+        neri_library::db::cache::usage(connection, neri_library::db::cache::LYRICS_BUCKET)
+    }));
+    let (index_bytes, index_records) =
+        attribute(database_usage(super::download_cmd::catalog::usage));
 
     let downloads = scan_download_roots(&download_roots);
-    let platform_list_files = aggregate_item("platform_list_cache", &platform_list, Some("platform_list"));
-    let staging_files = aggregate_item("download_staging", &download_staging, Some("download_staging"));
+    let platform_list_files =
+        aggregate_item("platform_list_cache", &platform_list, Some("platform_list"));
+    let staging_files = aggregate_item(
+        "download_staging",
+        &download_staging,
+        Some("download_staging"),
+    );
     let other_cache = other_cache_item(app_cache_dir.as_deref(), &classified_cache_paths);
     let mut sections = vec![StorageUsageSection {
         id: "cleanable_cache".into(),
@@ -183,8 +199,12 @@ pub async fn get_storage_usage(
             usage_item("audio_cache", playback_cache.as_deref(), Some("audio")),
             aggregate_item("image_cache", &image_cache, Some("image")),
             StorageUsageItem {
-                size_bytes: staging_files.size_bytes.saturating_add(downloads.staging.size_bytes),
-                file_count: staging_files.file_count.saturating_add(downloads.staging.file_count),
+                size_bytes: staging_files
+                    .size_bytes
+                    .saturating_add(downloads.staging.size_bytes),
+                file_count: staging_files
+                    .file_count
+                    .saturating_add(downloads.staging.file_count),
                 ..staging_files
             },
             aggregate_item("shared_media", &shared_media, Some("shared_media")),
@@ -218,11 +238,7 @@ pub async fn get_storage_usage(
         id: "diagnostics".into(),
         items: vec![
             aggregate_item("logs", &diagnostics[..2.min(diagnostics.len())], None),
-            aggregate_item(
-                "crash_logs",
-                &diagnostics[2.min(diagnostics.len())..],
-                None,
-            ),
+            aggregate_item("crash_logs", &diagnostics[2.min(diagnostics.len())..], None),
         ],
     });
 
@@ -284,11 +300,14 @@ pub async fn clear_storage_cache(
 ) -> AppResult<StorageClearResult> {
     let app_data_dir = app.path().app_data_dir().ok();
     let app_cache_dir = app.path().app_cache_dir().ok();
-    let playback_cache = app_cache_dir.as_ref().map(|dir| dir.join("playback-audio"));
+    let media_root = media_cache::media_cache_root(&app);
+    let playback_cache = media_root
+        .as_ref()
+        .map(|dir| dir.join(media_cache::PLAYBACK_AUDIO_DIR));
     let image_cache = append_child_path(
         child_paths(app_data_dir.as_deref(), &["covers", "thumbnails"]),
-        app_cache_dir.as_deref(),
-        "image_cache",
+        media_root.as_deref(),
+        media_cache::IMAGE_CACHE_DIR,
     );
     let download_staging = append_child_path(
         child_paths(app_data_dir.as_deref(), &["temp"]),
@@ -344,8 +363,12 @@ pub async fn clear_storage_cache(
         // 删不掉的条目（被占用、无权限）跳过继续，按实际释放的字节统计
         let failed = clear_directory_contents(&target);
         let after = stats_for_path(&target, &[]);
-        result.cleared_bytes = result.cleared_bytes.saturating_add(before.size_bytes.saturating_sub(after.size_bytes));
-        result.deleted_files = result.deleted_files.saturating_add(before.file_count.saturating_sub(after.file_count));
+        result.cleared_bytes = result
+            .cleared_bytes
+            .saturating_add(before.size_bytes.saturating_sub(after.size_bytes));
+        result.deleted_files = result
+            .deleted_files
+            .saturating_add(before.file_count.saturating_sub(after.file_count));
         result.failed_count = result.failed_count.saturating_add(failed);
     }
 
@@ -358,14 +381,15 @@ pub async fn clear_storage_cache(
 
     let mut buckets = Vec::new();
     if options.platform_list {
-        buckets.push(crate::db::cache::PLATFORM_DETAIL_BUCKET);
+        buckets.push(neri_library::db::cache::PLATFORM_DETAIL_BUCKET);
     }
     if options.lyrics_cache {
-        buckets.push(crate::db::cache::LYRICS_BUCKET);
+        buckets.push(neri_library::db::cache::LYRICS_BUCKET);
     }
     for bucket in buckets {
-        let cleared = crate::db::user_db()
-            .and_then(|database| database.write(|transaction| crate::db::cache::clear(transaction, bucket)));
+        let cleared = neri_library::db::user_db().and_then(|database| {
+            database.write(|transaction| neri_library::db::cache::clear(transaction, bucket))
+        });
         match cleared {
             Ok((bytes, records)) => {
                 result.cleared_bytes = result.cleared_bytes.saturating_add(bytes);
@@ -379,6 +403,108 @@ pub async fn clear_storage_cache(
     }
 
     Ok(result)
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaCacheRelocation {
+    pub location: MediaCacheLocation,
+    #[serde(flatten)]
+    pub report: RelocationReport,
+}
+
+/// 音频与封面缓存当前所在目录
+#[tauri::command]
+pub async fn get_media_cache_dir(app: AppHandle) -> AppResult<MediaCacheLocation> {
+    Ok(media_cache::location(&app))
+}
+
+/// 把音频与封面缓存改到 path，旧缓存按 existing 搬过去或丢弃
+#[tauri::command]
+pub async fn set_media_cache_dir(
+    app: AppHandle,
+    path: String,
+    existing: ExistingCacheAction,
+) -> AppResult<MediaCacheRelocation> {
+    let path = path.trim();
+    if path.is_empty() {
+        return Err(AppError::Other("CACHE_DIR_NOT_ABSOLUTE".into()));
+    }
+    change_media_cache_dir(app, Some(PathBuf::from(path)), existing).await
+}
+
+/// 缓存目录恢复默认位置
+#[tauri::command]
+pub async fn reset_media_cache_dir(
+    app: AppHandle,
+    existing: ExistingCacheAction,
+) -> AppResult<MediaCacheRelocation> {
+    change_media_cache_dir(app, None, existing).await
+}
+
+/// 在文件管理器里打开当前缓存目录
+#[tauri::command]
+pub async fn open_media_cache_dir(app: AppHandle) -> AppResult<()> {
+    let root = media_cache::media_cache_root(&app)
+        .ok_or_else(|| AppError::Other("cache directory unavailable".into()))?;
+    fs::create_dir_all(&root)?;
+    tauri_plugin_opener::open_path(&root, None::<&str>)
+        .map_err(|error| AppError::Other(format!("open failed: {error}")))
+}
+
+async fn change_media_cache_dir(
+    app: AppHandle,
+    target: Option<PathBuf>,
+    existing: ExistingCacheAction,
+) -> AppResult<MediaCacheRelocation> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _relocating = media_cache::RelocationGuard::acquire()?;
+        let default_root = media_cache::default_root(&app)
+            .ok_or_else(|| AppError::Other("cache directory unavailable".into()))?;
+        let old_root = media_cache::media_cache_root(&app).unwrap_or_else(|| default_root.clone());
+        let new_root = media_cache::prepare_root(target.as_deref().unwrap_or(&default_root))?;
+        if !media_cache::same_root(&old_root, &new_root) {
+            media_cache::ensure_no_overlap(&old_root, &new_root)?;
+        }
+        // 选中默认目录本身也按默认保存，界面上才能显示为默认位置
+        let stored = if media_cache::same_root(&new_root, &default_root) {
+            String::new()
+        } else {
+            new_root.to_string_lossy().into_owned()
+        };
+        {
+            let _write = media_cache::settings_write_lock();
+            let mut settings = store::load_settings(&app)?.settings;
+            settings.media_cache_dir = stored;
+            let saved = store::save_settings(&app, settings)?;
+            // 先切换再搬：搬移期间新缓存直接写进新目录
+            media_cache::set_custom_root(&saved.media_cache_dir);
+        }
+        // 正在播放的缓存不能搬走或删掉：本地会话 seek 时按原路径重开，远程流按原路径读写它的缓存条目
+        let in_use = {
+            let state = app.state::<crate::state::AppState>();
+            let player = state.player.lock();
+            media_cache::CacheInUse {
+                files: player.current_path.iter().map(PathBuf::from).collect(),
+                entries: player.current_cache_entry.iter().cloned().collect(),
+            }
+        };
+        let report = media_cache::relocate(&old_root, &new_root, existing, &in_use);
+        log::info!(
+            target: "storage",
+            "缓存目录已切换 moved={} bytes={} removed={} failed={}",
+            report.moved_files,
+            report.moved_bytes,
+            report.removed_files,
+            report.failed_count,
+        );
+        Ok(MediaCacheRelocation {
+            location: media_cache::location(&app),
+            report,
+        })
+    })
+    .await
+    .map_err(|error| AppError::Other(error.to_string()))?
 }
 
 fn remove_download_staging_files(path: &Path, result: &mut StorageClearResult) {
@@ -402,7 +528,9 @@ fn remove_download_staging_files(path: &Path, result: &mut StorageClearResult) {
 }
 
 fn usage_item(id: &str, path: Option<&Path>, cache_kind: Option<&str>) -> StorageUsageItem {
-    let stats = path.map(|value| stats_for_path(value, &[])).unwrap_or_default();
+    let stats = path
+        .map(|value| stats_for_path(value, &[]))
+        .unwrap_or_default();
     stats_item(
         id,
         stats,
@@ -445,7 +573,15 @@ fn stats_item(
 fn database_item(id: &str, size_bytes: u64, record_count: u64) -> StorageUsageItem {
     StorageUsageItem {
         record_count: Some(record_count),
-        ..stats_item(id, FileStats { size_bytes, file_count: 0 }, None, None)
+        ..stats_item(
+            id,
+            FileStats {
+                size_bytes,
+                file_count: 0,
+            },
+            None,
+            None,
+        )
     }
 }
 
@@ -453,7 +589,7 @@ fn database_item(id: &str, size_bytes: u64, record_count: u64) -> StorageUsageIt
 fn database_usage(
     measure: impl FnOnce(&rusqlite::Connection) -> AppResult<(u64, u64)>,
 ) -> (u64, u64) {
-    crate::db::user_db()
+    neri_library::db::user_db()
         .and_then(|database| database.read(measure))
         .unwrap_or_else(|error| {
             log::warn!(target: "storage", "数据库占用统计失败: {error}");
@@ -527,7 +663,8 @@ fn is_excluded(path: &Path, excluded: &[PathBuf]) -> bool {
     let path_key = canonical_key(path);
     excluded.iter().any(|root| {
         let root_key = canonical_key(root);
-        path_key == root_key || path_key.starts_with(&format!("{}{}", root_key, std::path::MAIN_SEPARATOR))
+        path_key == root_key
+            || path_key.starts_with(&format!("{}{}", root_key, std::path::MAIN_SEPARATOR))
     })
 }
 
@@ -572,7 +709,10 @@ fn download_roots(default_root: Option<&Path>, custom_root: Option<&str>) -> Vec
     }
     if let Some(custom) = custom_root.map(str::trim).filter(|value| !value.is_empty()) {
         let path = PathBuf::from(custom);
-        if !roots.iter().any(|root| canonical_key(root) == canonical_key(&path)) {
+        if !roots
+            .iter()
+            .any(|root| canonical_key(root) == canonical_key(&path))
+        {
             roots.push(path);
         }
     }
@@ -603,7 +743,10 @@ fn scan_download_path(path: &Path, stats: &mut DownloadStats) {
             size_bytes: fs::metadata(path).map(|meta| meta.len()).unwrap_or(0),
             file_count: 1,
         };
-        let extension = path.extension().and_then(|value| value.to_str()).unwrap_or("");
+        let extension = path
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or("");
         if is_download_staging_file(path) {
             stats.staging += file_stats;
         } else if matches!(extension.to_ascii_lowercase().as_str(), "lrc" | "tlrc") {
@@ -662,12 +805,22 @@ mod tests {
         #[cfg(windows)]
         let guard = {
             use std::os::windows::fs::OpenOptionsExt;
-            fs::OpenOptions::new().read(true).share_mode(0).open(locked.join("held.audio")).unwrap()
+            fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(locked.join("held.audio"))
+                .unwrap()
         };
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
+            // root（例如 Linux 容器里跑测试）会绕过目录权限，这时造不出「删不掉」的条目，
+            // 场景本身不成立，恢复权限后直接结束；普通用户与 CI 上照常断言
+            if fs::write(locked.join("probe"), b"").is_ok() {
+                fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+                return;
+            }
         }
 
         assert_eq!(clear_directory_contents(root.path()), 1);
@@ -688,9 +841,18 @@ mod tests {
     fn webview_profile_and_debug_stores_are_not_cache() {
         let root = tempfile::tempdir().unwrap();
         fs::create_dir_all(root.path().join("EBWebView/Default/Local Storage")).unwrap();
-        fs::write(root.path().join("EBWebView/Default/Local Storage/leveldb.ldb"), vec![0; 4096]).unwrap();
+        fs::write(
+            root.path()
+                .join("EBWebView/Default/Local Storage/leveldb.ldb"),
+            vec![0; 4096],
+        )
+        .unwrap();
         fs::create_dir_all(root.path().join("debug-credentials")).unwrap();
-        fs::write(root.path().join("debug-credentials/store.bin"), vec![0; 512]).unwrap();
+        fs::write(
+            root.path().join("debug-credentials/store.bin"),
+            vec![0; 512],
+        )
+        .unwrap();
         fs::create_dir_all(root.path().join("playback-audio/ab")).unwrap();
         fs::write(root.path().join("playback-audio/ab/x.audio"), vec![0; 100]).unwrap();
         fs::write(root.path().join("stray.tmp"), vec![0; 10]).unwrap();
@@ -700,7 +862,10 @@ mod tests {
         excluded.push(root.path().join("playback-audio"));
         let other = other_cache_item(Some(root.path()), &excluded);
         assert_eq!(other.size_bytes, 10, "only the stray file is other cache");
-        assert_eq!(aggregate_item("webview_data", &webview, None).size_bytes, 4096 + 512);
+        assert_eq!(
+            aggregate_item("webview_data", &webview, None).size_bytes,
+            4096 + 512
+        );
     }
 
     #[test]
@@ -716,7 +881,11 @@ mod tests {
         assert_eq!(stats.staging.size_bytes, 250);
         assert_eq!(stats.staging.file_count, 2);
 
-        let mut result = StorageClearResult { cleared_bytes: 0, deleted_files: 0, failed_count: 0 };
+        let mut result = StorageClearResult {
+            cleared_bytes: 0,
+            deleted_files: 0,
+            failed_count: 0,
+        };
         remove_download_staging_files(root.path(), &mut result);
         assert_eq!(result.cleared_bytes, 250);
         assert!(root.path().join("song.flac").exists());

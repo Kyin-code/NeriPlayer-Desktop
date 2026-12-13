@@ -1,12 +1,21 @@
 import { defineStore } from 'pinia'
-import { ref, watch, type Ref } from 'vue'
+import { ref, shallowRef, watch, type Ref } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { createLogger } from '@/utils/logger'
 import { normalizeDesktopLyricsStyle, sanitizeFontFamily, type DesktopLyricsStyle } from '@/modules/desktopLyrics/style'
 import { normalizeShortcutBindings, type ShortcutBindings } from '@/modules/shortcuts/bindings'
 import { migrateLegacyAudioEffects, normalizeAudioEffectsSettings, type AudioEffectsSettings } from '@/modules/audioEffects/model'
+import { DEFAULT_LYRIC_SOURCES, type DefaultLyricSource } from '@/modules/lyrics/lyricSourcePreference'
+import { normalizeUiScale, UI_SCALE_DEFAULT, UI_SCALE_MAX, UI_SCALE_MIN, UI_SCALE_STEP } from '@/modules/settings/uiScaleRange'
+import { normalizeTextScale, TEXT_SCALE_DEFAULT } from '@/modules/settings/textScale'
+import { BACKGROUND_TINT_DEFAULT, BACKGROUND_TINT_STRENGTH_DEFAULT, clampTintStrength, normalizeBackgroundTint } from '@/utils/theme/cleanScheme'
+import { normalizeLibraryTabOrder, type LibraryTabKey } from '@/modules/library/libraryTabOrder'
 
 const log = createLogger('settings')
+
+// 取值域已下沉到 modules，这里继续导出以兼容现有调用方
+export { DEFAULT_LYRIC_SOURCES, normalizeUiScale, UI_SCALE_DEFAULT, UI_SCALE_MAX, UI_SCALE_MIN, UI_SCALE_STEP }
+export type { DefaultLyricSource }
 
 export type ThemeMode = 'system' | 'dark' | 'light'
 export type CoverStyle = 'disc' | 'card'
@@ -17,23 +26,28 @@ export const YOUTUBE_PLAYBACK_SOURCES = [
   'automatic', 'visionos', 'android_vr', 'web_remix', 'tv_html5', 'web_creator',
 ] as const
 export type YouTubePlaybackSource = typeof YOUTUBE_PLAYBACK_SOURCES[number]
-/** 与 Android LyricSourcePreference.storageValue 一致 */
-export const DEFAULT_LYRIC_SOURCES = [
-  'automatic', 'cloud_music', 'kugou', 'qq_music', 'lrclib', 'amll_ttml',
-] as const
-export type DefaultLyricSource = typeof DEFAULT_LYRIC_SOURCES[number]
 
 export interface AppSettings {
   formatVersion: number
   darkMode: ThemeMode
   themeColor: string
   uiScale: number
+  /** 只缩放文字的百分比（85–150），与 uiScale 的整体缩放独立 */
+  textScale: number
+  /** 背景偏色来源：accent 跟随强调色 / neutral 纯中性 / #rrggbb 指定颜色 */
+  backgroundTint: string
+  /** 背景偏色强度 0–100 */
+  backgroundTintStrength: number
   appFontFamily: string
   lyricFontFamily: string
   locale: string
   defaultScreen: string
+  /** 媒体库顶部标签的自定义顺序，空数组表示跟随默认顺序（对齐 Android library_tab_order） */
+  libraryTabOrder: LibraryTabKey[]
   /** 关闭主窗口时收进托盘继续播放；关掉后关闭即退出 */
   closeToTray: boolean
+  /** 开机自启拉起时不弹出主窗口，留在托盘；手动打开照常显示 */
+  autostartToTray: boolean
   showMenuBarLyrics: boolean
   showCoverBadge: boolean
   showNowPlayingTitle: boolean
@@ -61,7 +75,11 @@ export interface AppSettings {
   crossfadeOutDuration: number
   keepProgress: boolean
   rememberLongFormProgress: boolean
+  /** 查询 BilibiliSponsorBlock 社区片段并自动跳过（Android bili_sponsor_block_enabled），会把 BV 号哈希前缀发给第三方，默认关 */
+  biliSponsorBlockEnabled: boolean
   keepPlaybackMode: boolean
+  /** 播放超过 3 秒时「上一首」先回到本曲开头；关掉后总是直接切到上一首 */
+  prevRestartsTrack: boolean
   doubleClickPlay: boolean
   localLibrarySortBy: LocalLibrarySortBy
   localLibrarySortDescending: boolean
@@ -75,6 +93,10 @@ export interface AppSettings {
   kugouOffset: number
   lrclibOffset: number
   amllTtmlOffset: number
+  biliCcSubtitleOffset: number
+  biliCcSubtitleEnabled: boolean
+  biliCcSubtitleLanguage: string
+  biliCcSubtitleAiFallback: boolean
   coverStyle: CoverStyle
   advancedLyrics: boolean
   /** 有逐字结果时优先用；关闭后不再用 AMLL/酷狗补逐字（Android prefer_word_timed_lyrics） */
@@ -95,9 +117,25 @@ export interface AppSettings {
   youtubeQuality: string
   biliQuality: string
   youtubePlaybackSource: YouTubePlaybackSource
+  /** YouTube 内容语言，空串为按界面语言推导（Android youtube_content_language），取值由后端按白名单规整 */
+  youtubeContentLanguage: string
+  /** YouTube 内容地区，空串为按界面语言推导（Android youtube_content_country） */
+  youtubeContentCountry: string
+  /** 目录里隐藏露骨内容（Android youtube_hide_explicit） */
+  youtubeHideExplicit: boolean
+  /** 目录里隐藏 MV（Android youtube_hide_music_videos） */
+  youtubeHideMusicVideos: boolean
   neteaseAutoSourceSwitch: boolean
   neteaseLocalSourceFallback: boolean
+  /** 收听计入网易云听歌记录（Android netease_play_history_sync_enabled），会把收听发给平台，默认关 */
+  neteasePlayHistorySyncEnabled: boolean
+  /** 播放进度计入 B 站观看历史（Android bili_play_history_sync_enabled），默认关 */
+  biliPlayHistorySyncEnabled: boolean
   bypassProxy: boolean
+  /** 自定义代理 `http://host:port` / `socks5://host:port`，空串为关闭（Android network_proxy_endpoint） */
+  networkProxyEndpoint: string
+  /** DNS over HTTPS 地址，空串为系统 DNS（Android network_doh_endpoint） */
+  networkDohEndpoint: string
   internationalizationEnabled: boolean
   exploreSearchHistoryEnabled: boolean
   backgroundImageUri: string
@@ -115,6 +153,8 @@ export interface AppSettings {
   maxCacheSize: number
   downloadNameTemplate: string
   downloadDir: string
+  /** 音频与封面缓存的自定义目录，空串为默认缓存目录；只能经 set_media_cache_dir 修改 */
+  mediaCacheDir: string
   downloadParallelism: number
   downloadAutoFillMetadata: boolean
   downloadEmbedLyrics: boolean
@@ -130,6 +170,8 @@ export interface AppSettings {
   ltShareAudioLinks: boolean
   volume: number
   audioOutputDevice: string
+  /** Windows WASAPI 独占输出；其它平台不显示、不生效 */
+  audioExclusiveMode: boolean
   playbackSpeed: number
   playbackPitch: number
   vinylEffectEnabled: boolean
@@ -161,10 +203,6 @@ export const MAX_DOWNLOAD_PARALLELISM = 8
 export const DEFAULT_DOWNLOAD_PARALLELISM = 6
 export const MIN_MEDIA_CACHE_SIZE_MB = 256
 export const MAX_MEDIA_CACHE_SIZE_MB = 512 * 1024
-export const UI_SCALE_DEFAULT = 100
-export const UI_SCALE_MIN = 25
-export const UI_SCALE_MAX = 1000
-export const UI_SCALE_STEP = 5
 // 对齐 Android LyricFontScale 0.5–1.6
 export const LYRIC_FONT_SCALE_MIN = 0.5
 export const LYRIC_FONT_SCALE_MAX = 1.6
@@ -197,11 +235,16 @@ const DEFAULT_SETTINGS: AppSettings = {
   darkMode: 'dark',
   themeColor: 'purple',
   uiScale: UI_SCALE_DEFAULT,
+  textScale: TEXT_SCALE_DEFAULT,
+  backgroundTint: BACKGROUND_TINT_DEFAULT,
+  backgroundTintStrength: BACKGROUND_TINT_STRENGTH_DEFAULT,
   appFontFamily: '',
   lyricFontFamily: '',
   locale: detectLocale(),
   defaultScreen: 'home',
+  libraryTabOrder: [],
   closeToTray: true,
+  autostartToTray: true,
   showCoverBadge: true,
   showNowPlayingTitle: true,
   showToolbarDock: true,
@@ -227,7 +270,9 @@ const DEFAULT_SETTINGS: AppSettings = {
   crossfadeOutDuration: 500,
   keepProgress: true,
   rememberLongFormProgress: true,
+  biliSponsorBlockEnabled: false,
   keepPlaybackMode: true,
+  prevRestartsTrack: true,
   doubleClickPlay: false,
   localLibrarySortBy: 'default',
   localLibrarySortDescending: false,
@@ -241,6 +286,10 @@ const DEFAULT_SETTINGS: AppSettings = {
   kugouOffset: 0,
   lrclibOffset: 0,
   amllTtmlOffset: 0,
+  biliCcSubtitleOffset: 0,
+  biliCcSubtitleEnabled: true,
+  biliCcSubtitleLanguage: '',
+  biliCcSubtitleAiFallback: true,
   coverStyle: 'card',
   advancedLyrics: true,
   preferWordTimedLyrics: true,
@@ -257,9 +306,17 @@ const DEFAULT_SETTINGS: AppSettings = {
   youtubeQuality: 'very_high',
   biliQuality: 'high',
   youtubePlaybackSource: 'automatic',
+  youtubeContentLanguage: '',
+  youtubeContentCountry: '',
+  youtubeHideExplicit: false,
+  youtubeHideMusicVideos: false,
   neteaseAutoSourceSwitch: false,
   neteaseLocalSourceFallback: false,
+  neteasePlayHistorySyncEnabled: false,
+  biliPlayHistorySyncEnabled: false,
   bypassProxy: true,
+  networkProxyEndpoint: '',
+  networkDohEndpoint: '',
   internationalizationEnabled: false,
   exploreSearchHistoryEnabled: true,
   backgroundImageUri: '',
@@ -274,6 +331,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   maxCacheSize: 1024,
   downloadNameTemplate: DEFAULT_DOWNLOAD_NAME_TEMPLATE,
   downloadDir: '',
+  mediaCacheDir: '',
   downloadParallelism: DEFAULT_DOWNLOAD_PARALLELISM,
   downloadAutoFillMetadata: true,
   downloadEmbedLyrics: false,
@@ -289,6 +347,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   ltShareAudioLinks: true,
   volume: 1,
   audioOutputDevice: '',
+  audioExclusiveMode: false,
   playbackSpeed: 1,
   playbackPitch: 1,
   vinylEffectEnabled: false,
@@ -310,6 +369,7 @@ const LEGACY_KEYS: Partial<Record<SettingKey, string>> = {
   appFontFamily: 'app_font_family',
   lyricFontFamily: 'lyric_font_family',
   defaultScreen: 'default_screen',
+  libraryTabOrder: 'library_tab_order',
   showCoverBadge: 'cover_badge',
   showNowPlayingTitle: 'np_title',
   showToolbarDock: 'np_toolbar',
@@ -450,6 +510,7 @@ function hasLegacySnapshot(): boolean {
     || localStorage.getItem('neri:player-state') !== null
 }
 
+/** Restore settings over current defaults and normalize persisted values before use or export. */
 function normalizeSnapshot(input: unknown): AppSettings {
   const source = input && typeof input === 'object' ? input as Partial<AppSettings> : {}
   const result = { ...DEFAULT_SETTINGS, equalizerBands: [...DEFAULT_SETTINGS.equalizerBands] }
@@ -478,6 +539,9 @@ function normalizeSnapshot(input: unknown): AppSettings {
 
   if (!['system', 'dark', 'light'].includes(result.darkMode)) result.darkMode = DEFAULT_SETTINGS.darkMode
   result.uiScale = normalizeUiScale(result.uiScale)
+  result.textScale = normalizeTextScale(result.textScale)
+  result.backgroundTint = normalizeBackgroundTint(result.backgroundTint)
+  result.backgroundTintStrength = clampTintStrength(result.backgroundTintStrength)
   result.appFontFamily = sanitizeFontFamily(result.appFontFamily)
   result.lyricFontFamily = sanitizeFontFamily(result.lyricFontFamily)
   if (!['disc', 'card'].includes(result.coverStyle)) result.coverStyle = DEFAULT_SETTINGS.coverStyle
@@ -486,16 +550,23 @@ function normalizeSnapshot(input: unknown): AppSettings {
   if (!('colorMode' in source) && legacyDynamicColor === true) result.colorMode = 'cover'
   if (!['system', 'default', 'cover'].includes(result.colorMode)) result.colorMode = DEFAULT_SETTINGS.colorMode
   if (!['home', 'explore', 'library'].includes(result.defaultScreen)) result.defaultScreen = DEFAULT_SETTINGS.defaultScreen
+  // 上面的通用数组分支只收数字数组，这里单独规整；同时换掉与默认值共用的数组引用
+  result.libraryTabOrder = normalizeLibraryTabOrder(source.libraryTabOrder)
   if (!['default', 'modified', 'title', 'artist', 'album', 'duration'].includes(result.localLibrarySortBy)) result.localLibrarySortBy = DEFAULT_SETTINGS.localLibrarySortBy
   if (!['zh-CN', 'zh-TW', 'en', 'ja'].includes(result.locale)) result.locale = DEFAULT_SETTINGS.locale
   if (!['off', 'error', 'warn', 'info', 'debug', 'trace'].includes(result.logLevel)) result.logLevel = DEFAULT_SETTINGS.logLevel
   if (result.themeColor.startsWith('#')) result.themeColor = result.themeColor === '#6750A4' ? 'purple' : DEFAULT_SETTINGS.themeColor
   result.youtubePlaybackSource = normalizeYouTubePlaybackSource(result.youtubePlaybackSource)
+  result.youtubeContentLanguage = result.youtubeContentLanguage.trim()
+  result.youtubeContentCountry = result.youtubeContentCountry.trim()
   result.downloadParallelism = Number.isFinite(result.downloadParallelism)
     ? clamp(Math.round(result.downloadParallelism), MIN_DOWNLOAD_PARALLELISM, MAX_DOWNLOAD_PARALLELISM)
     : DEFAULT_DOWNLOAD_PARALLELISM
   result.downloadNameTemplate = result.downloadNameTemplate.trim() || DEFAULT_DOWNLOAD_NAME_TEMPLATE
   result.downloadDir = result.downloadDir.trim()
+  result.mediaCacheDir = result.mediaCacheDir.trim()
+  result.networkProxyEndpoint = result.networkProxyEndpoint.trim()
+  result.networkDohEndpoint = result.networkDohEndpoint.trim()
   // 网易云「较高」的取值是 higher（与播放页、Android 一致）；旧版设置页写的是 high
   result.neteaseQuality = normalizeChoice(canonicalNeteaseQuality(result.neteaseQuality), NETEASE_QUALITIES, 'exhigh')
   result.qqMusicQuality = normalizeChoice(result.qqMusicQuality, QQ_QUALITIES, 'high')
@@ -533,6 +604,8 @@ function normalizeSnapshot(input: unknown): AppSettings {
   result.kugouOffset = normalizeLyricDefaultOffset(result.kugouOffset, DEFAULT_SETTINGS.kugouOffset)
   result.lrclibOffset = normalizeLyricDefaultOffset(result.lrclibOffset, DEFAULT_SETTINGS.lrclibOffset)
   result.amllTtmlOffset = normalizeLyricDefaultOffset(result.amllTtmlOffset, DEFAULT_SETTINGS.amllTtmlOffset)
+  result.biliCcSubtitleOffset = normalizeLyricDefaultOffset(result.biliCcSubtitleOffset, DEFAULT_SETTINGS.biliCcSubtitleOffset)
+  result.biliCcSubtitleLanguage = /^[a-zA-Z0-9_-]{1,32}$/.test(result.biliCcSubtitleLanguage.trim()) ? result.biliCcSubtitleLanguage.trim() : ''
   result.coverBlurAmount = clamp(result.coverBlurAmount, 0, MAX_COVER_BLUR_AMOUNT)
   result.coverBlurDarken = clamp(result.coverBlurDarken, 0, 1)
   result.backgroundImageBlur = clamp(result.backgroundImageBlur, 0, 100)
@@ -580,11 +653,6 @@ function normalizeChoice(value: string, allowed: string[], fallback: string): st
 
 function canonicalNeteaseQuality(value: string): string {
   return value.trim() === 'high' ? 'higher' : value
-}
-
-export function normalizeUiScale(value: unknown): number {
-  if (typeof value !== 'number' || !Number.isFinite(value)) return UI_SCALE_DEFAULT
-  return Math.round(Math.min(UI_SCALE_MAX, Math.max(UI_SCALE_MIN, value)) / UI_SCALE_STEP) * UI_SCALE_STEP
 }
 
 /** 歌词来源的默认偏移：按 50ms 对齐并夹到 ±5000ms（Android normalizeLyricDefaultOffsetMs）；非数值回到默认 */
@@ -652,11 +720,16 @@ export const useSettingsStore = defineStore('settings', () => {
   const darkMode = ref<ThemeMode>(initial.darkMode)
   const themeColor = ref(initial.themeColor)
   const uiScale = ref(initial.uiScale)
+  const textScale = ref(initial.textScale)
+  const backgroundTint = ref(initial.backgroundTint)
+  const backgroundTintStrength = ref(initial.backgroundTintStrength)
   const appFontFamily = ref(initial.appFontFamily)
   const lyricFontFamily = ref(initial.lyricFontFamily)
   const locale = ref(initial.locale)
   const defaultScreen = ref(initial.defaultScreen)
+  const libraryTabOrder = ref<LibraryTabKey[]>(initial.libraryTabOrder)
   const closeToTray = ref(initial.closeToTray)
+  const autostartToTray = ref(initial.autostartToTray)
   const showCoverBadge = ref(initial.showCoverBadge)
   const showNowPlayingTitle = ref(initial.showNowPlayingTitle)
   const showToolbarDock = ref(initial.showToolbarDock)
@@ -682,7 +755,9 @@ export const useSettingsStore = defineStore('settings', () => {
   const crossfadeOutDuration = ref(initial.crossfadeOutDuration)
   const keepProgress = ref(initial.keepProgress)
   const rememberLongFormProgress = ref(initial.rememberLongFormProgress)
+  const biliSponsorBlockEnabled = ref(initial.biliSponsorBlockEnabled)
   const keepPlaybackMode = ref(initial.keepPlaybackMode)
+  const prevRestartsTrack = ref(initial.prevRestartsTrack)
   const doubleClickPlay = ref(initial.doubleClickPlay)
   const localLibrarySortBy = ref<LocalLibrarySortBy>(initial.localLibrarySortBy)
   const localLibrarySortDescending = ref(initial.localLibrarySortDescending)
@@ -696,6 +771,10 @@ export const useSettingsStore = defineStore('settings', () => {
   const kugouOffset = ref(initial.kugouOffset)
   const lrclibOffset = ref(initial.lrclibOffset)
   const amllTtmlOffset = ref(initial.amllTtmlOffset)
+  const biliCcSubtitleOffset = ref(initial.biliCcSubtitleOffset)
+  const biliCcSubtitleEnabled = ref(initial.biliCcSubtitleEnabled)
+  const biliCcSubtitleLanguage = ref(initial.biliCcSubtitleLanguage)
+  const biliCcSubtitleAiFallback = ref(initial.biliCcSubtitleAiFallback)
   const coverStyle = ref<CoverStyle>(initial.coverStyle)
   const advancedLyrics = ref(initial.advancedLyrics)
   const preferWordTimedLyrics = ref(initial.preferWordTimedLyrics)
@@ -712,9 +791,17 @@ export const useSettingsStore = defineStore('settings', () => {
   const youtubeQuality = ref(initial.youtubeQuality)
   const biliQuality = ref(initial.biliQuality)
   const youtubePlaybackSource = ref(initial.youtubePlaybackSource)
+  const youtubeContentLanguage = ref(initial.youtubeContentLanguage)
+  const youtubeContentCountry = ref(initial.youtubeContentCountry)
+  const youtubeHideExplicit = ref(initial.youtubeHideExplicit)
+  const youtubeHideMusicVideos = ref(initial.youtubeHideMusicVideos)
   const neteaseAutoSourceSwitch = ref(initial.neteaseAutoSourceSwitch)
   const neteaseLocalSourceFallback = ref(initial.neteaseLocalSourceFallback)
+  const neteasePlayHistorySyncEnabled = ref(initial.neteasePlayHistorySyncEnabled)
+  const biliPlayHistorySyncEnabled = ref(initial.biliPlayHistorySyncEnabled)
   const bypassProxy = ref(initial.bypassProxy)
+  const networkProxyEndpoint = ref(initial.networkProxyEndpoint)
+  const networkDohEndpoint = ref(initial.networkDohEndpoint)
   const internationalizationEnabled = ref(initial.internationalizationEnabled)
   const exploreSearchHistoryEnabled = ref(initial.exploreSearchHistoryEnabled)
   const backgroundImageUri = ref(initial.backgroundImageUri)
@@ -729,6 +816,7 @@ export const useSettingsStore = defineStore('settings', () => {
   const maxCacheSize = ref(initial.maxCacheSize)
   const downloadNameTemplate = ref(initial.downloadNameTemplate)
   const downloadDir = ref(initial.downloadDir)
+  const mediaCacheDir = ref(initial.mediaCacheDir)
   const downloadParallelism = ref(initial.downloadParallelism)
   const downloadAutoFillMetadata = ref(initial.downloadAutoFillMetadata)
   const downloadEmbedLyrics = ref(initial.downloadEmbedLyrics)
@@ -744,6 +832,7 @@ export const useSettingsStore = defineStore('settings', () => {
   const ltShareAudioLinks = ref(initial.ltShareAudioLinks)
   const volume = ref(initial.volume)
   const audioOutputDevice = ref(initial.audioOutputDevice)
+  const audioExclusiveMode = ref(initial.audioExclusiveMode)
   const playbackSpeed = ref(initial.playbackSpeed)
   const playbackPitch = ref(initial.playbackPitch)
   const vinylEffectEnabled = ref(initial.vinylEffectEnabled)
@@ -758,28 +847,32 @@ export const useSettingsStore = defineStore('settings', () => {
   const globalShortcutsEnabled = ref(initial.globalShortcutsEnabled)
 
   const settingRefs: SettingRefs = {
-    darkMode, themeColor, uiScale, appFontFamily, lyricFontFamily, locale, defaultScreen, closeToTray, showCoverBadge,
+    darkMode, themeColor, uiScale, textScale, backgroundTint, backgroundTintStrength, appFontFamily, lyricFontFamily, locale, defaultScreen, libraryTabOrder, closeToTray, autostartToTray, showCoverBadge,
     showNowPlayingTitle, showToolbarDock, showQualitySwitch, showAudioCodec,
     showAudioSpec, lyricFontScale, lyricTranslationScale, crossfade, normalizeVolume, multichannelDrc, volumeBalance, fadeIn,
     showAudioBitrate, showAudioFormat, showAudioChannels, showAudioSampleRate, showAudioBitDepth,
     fadeInDuration, fadeOutDuration, crossfadeNext, crossfadeInDuration,
-    crossfadeOutDuration, keepProgress, rememberLongFormProgress, keepPlaybackMode, doubleClickPlay,
+    crossfadeOutDuration, keepProgress, rememberLongFormProgress, biliSponsorBlockEnabled, keepPlaybackMode, prevRestartsTrack,
+    doubleClickPlay,
     localLibrarySortBy, localLibrarySortDescending, showTranslation,
     showRomanization, lyricBlur, lyricBlurAmount, lyricEmphasisThresholdMs, cloudMusicOffset, qqMusicOffset, kugouOffset, lrclibOffset,
-    amllTtmlOffset, coverStyle,
+    amllTtmlOffset, biliCcSubtitleOffset, biliCcSubtitleEnabled, biliCcSubtitleLanguage, biliCcSubtitleAiFallback, coverStyle,
     advancedLyrics, preferWordTimedLyrics, defaultLyricSource, dynamicBackground, colorMode, audioReactive,
     lowPerformanceMode, coverBlurBg,
     coverBlurAmount, coverBlurDarken, neteaseQuality, qqMusicQuality,
-    youtubeQuality, biliQuality, bypassProxy, internationalizationEnabled, exploreSearchHistoryEnabled,
-    youtubePlaybackSource, neteaseAutoSourceSwitch, neteaseLocalSourceFallback,
+    youtubeQuality, biliQuality, bypassProxy, networkProxyEndpoint, networkDohEndpoint,
+    internationalizationEnabled, exploreSearchHistoryEnabled,
+    youtubePlaybackSource, youtubeContentLanguage, youtubeContentCountry, youtubeHideExplicit, youtubeHideMusicVideos,
+    neteaseAutoSourceSwitch, neteaseLocalSourceFallback,
+    neteasePlayHistorySyncEnabled, biliPlayHistorySyncEnabled,
     backgroundImageUri, backgroundImageBlur, backgroundImageAlpha, backgroundImageDim, enhancedAdvancedBlur,
     enhancedAdvancedBlurRadius, devModeEnabled,
     logToFile, logLevel,
-    maxCacheSize, downloadNameTemplate, downloadDir, ltServerUrl, ltNickname,
+    maxCacheSize, downloadNameTemplate, downloadDir, mediaCacheDir, ltServerUrl, ltNickname,
     downloadParallelism, downloadAutoFillMetadata, downloadEmbedLyrics,
     downloadFollowPlaybackQuality, downloadNeteaseQuality, downloadQqMusicQuality,
     downloadYoutubeQuality, downloadBiliQuality,
-    ltAllowMemberControl, ltAutoPauseOnMemberChange, ltShareAudioLinks, volume, audioOutputDevice,
+    ltAllowMemberControl, ltAutoPauseOnMemberChange, ltShareAudioLinks, volume, audioOutputDevice, audioExclusiveMode,
     playbackSpeed, playbackPitch, vinylEffectEnabled, audioEffects, loudnessGainMb, equalizerEnabled, equalizerPresetId,
     equalizerBands, desktopLyrics, showMenuBarLyrics, shortcutBindings, globalShortcutsEnabled,
   }
@@ -787,6 +880,14 @@ export const useSettingsStore = defineStore('settings', () => {
   const isHydrated = ref(false)
   let hydrationPromise: Promise<void> | null = null
   let persistTimer: ReturnType<typeof setTimeout> | null = null
+  // 最近一次与后端一致的设置；applySnapshot 换掉对象型设置会触发 deep watch，内容没变时不再重复保存
+  let syncedSnapshot: AppSettings | null = null
+  // 同一份值的响应式出口：依赖后端已采用设置的动作（如重拉 YouTube 目录）按它变化触发，防抖保存成功也算
+  const savedSnapshot = shallowRef<AppSettings | null>(null)
+  // 已发出但尚未完成的保存；完成后后端会是这个值，跳过判断要以它为准
+  let pendingSnapshot: AppSettings | null = null
+  // 保存串行执行，后发出的写入一定后落盘
+  let persistChain: Promise<void> = Promise.resolve()
 
   function snapshot(): AppSettings {
     const result = { formatVersion: SETTINGS_FORMAT_VERSION } as AppSettings
@@ -809,18 +910,44 @@ export const useSettingsStore = defineStore('settings', () => {
     }
   }
 
-  async function persistNow() {
+  /** 立即保存；结果为 false 表示后端没写进去，依赖新设置的后续动作应当放弃 */
+  function persistNow(): Promise<boolean> {
     const next = snapshot()
+    pendingSnapshot = next
     writeLegacyShadow(next)
+    const run = persistChain.then(() => save(next))
+    persistChain = run.then(() => undefined)
+    return run
+  }
+
+  function markSynced(value: AppSettings) {
+    syncedSnapshot = value
+    savedSnapshot.value = value
+  }
+
+  function adoptLoaded() {
+    const current = snapshot()
+    markSynced(current)
+    writeLegacyShadow(current)
+  }
+
+  async function save(next: AppSettings): Promise<boolean> {
     try {
       const saved = await invoke<AppSettings | undefined>('save_settings', { settings: next })
+      const accepted = saved ? normalizeSnapshot(saved) : next
+      markSynced(accepted)
       // Rust 会再规整一遍（去空白、夹范围）；保存期间没有新改动时采用它，两边不必等到重启才一致
-      if (saved && sameSnapshot(snapshot(), next) && !sameSnapshot(normalizeSnapshot(saved), next)) {
+      if (saved && sameSnapshot(snapshot(), next) && !sameSnapshot(accepted, next)) {
         applySnapshot(saved)
       }
+      return true
     } catch (error) {
       // 浏览器开发模式没有 Rust bridge 时仍保留 localStorage 兼容缓存
-      if (hasTauriBridge()) log.error('save_settings failed:', error)
+      if (!hasTauriBridge()) return true
+      log.error('save_settings failed:', error)
+      return false
+    } finally {
+      if (pendingSnapshot === next) pendingSnapshot = null
     }
   }
 
@@ -829,6 +956,8 @@ export const useSettingsStore = defineStore('settings', () => {
     if (persistTimer) clearTimeout(persistTimer)
     persistTimer = setTimeout(() => {
       persistTimer = null
+      const expected = pendingSnapshot ?? syncedSnapshot
+      if (expected && sameSnapshot(snapshot(), expected)) return
       void persistNow()
     }, 180)
   }
@@ -843,11 +972,12 @@ export const useSettingsStore = defineStore('settings', () => {
         applySnapshot(loaded.persisted ? loaded.settings : legacy)
         isHydrated.value = true
         if (shouldMigrate || !loaded.persisted) await persistNow()
-        else writeLegacyShadow(snapshot())
+        else adoptLoaded()
       } catch {
         applySnapshot(readLegacySnapshot())
         isHydrated.value = true
-        writeLegacyShadow(snapshot())
+        // 没有后端时只维护 localStorage 影子，读入本身不算改动
+        adoptLoaded()
       }
     })()
     return hydrationPromise
@@ -856,29 +986,32 @@ export const useSettingsStore = defineStore('settings', () => {
   watch(Object.values(settingRefs), schedulePersist, { deep: true })
 
   return {
-    isHydrated, hydrate, snapshot, applySnapshot,
-    darkMode, themeColor, uiScale, appFontFamily, lyricFontFamily, locale, coverStyle,
-    defaultScreen, closeToTray, showCoverBadge, showNowPlayingTitle, showToolbarDock,
+    isHydrated, hydrate, snapshot, applySnapshot, persistNow, savedSnapshot,
+    darkMode, themeColor, uiScale, textScale, backgroundTint, backgroundTintStrength, appFontFamily, lyricFontFamily, locale, coverStyle,
+    defaultScreen, libraryTabOrder, closeToTray, autostartToTray, showCoverBadge, showNowPlayingTitle, showToolbarDock,
     showQualitySwitch, showAudioCodec, showAudioSpec, lyricFontScale, lyricTranslationScale,
     showAudioBitrate, showAudioFormat, showAudioChannels, showAudioSampleRate, showAudioBitDepth,
     crossfade, normalizeVolume, multichannelDrc, volumeBalance, fadeIn, fadeInDuration, fadeOutDuration,
     crossfadeNext, crossfadeInDuration, crossfadeOutDuration,
-    keepProgress, rememberLongFormProgress, keepPlaybackMode, doubleClickPlay,
+    keepProgress, rememberLongFormProgress, biliSponsorBlockEnabled, keepPlaybackMode, prevRestartsTrack, doubleClickPlay,
     localLibrarySortBy, localLibrarySortDescending, showTranslation, showRomanization,
     lyricBlur, lyricBlurAmount, lyricEmphasisThresholdMs,
     cloudMusicOffset, qqMusicOffset, kugouOffset, lrclibOffset, amllTtmlOffset,
+    biliCcSubtitleOffset, biliCcSubtitleEnabled, biliCcSubtitleLanguage, biliCcSubtitleAiFallback,
     advancedLyrics, preferWordTimedLyrics, defaultLyricSource, dynamicBackground,
     colorMode, audioReactive, lowPerformanceMode, coverBlurBg, coverBlurAmount, coverBlurDarken,
-    neteaseQuality, qqMusicQuality, youtubeQuality, biliQuality, bypassProxy,
-    youtubePlaybackSource, neteaseAutoSourceSwitch, neteaseLocalSourceFallback,
+    neteaseQuality, qqMusicQuality, youtubeQuality, biliQuality, bypassProxy, networkProxyEndpoint, networkDohEndpoint,
+    youtubePlaybackSource, youtubeContentLanguage, youtubeContentCountry, youtubeHideExplicit, youtubeHideMusicVideos,
+    neteaseAutoSourceSwitch, neteaseLocalSourceFallback,
+    neteasePlayHistorySyncEnabled, biliPlayHistorySyncEnabled,
     internationalizationEnabled, exploreSearchHistoryEnabled, backgroundImageUri, backgroundImageBlur,
     backgroundImageAlpha, backgroundImageDim, enhancedAdvancedBlur, enhancedAdvancedBlurRadius,
     devModeEnabled, logToFile, logLevel, maxCacheSize, downloadNameTemplate,
-    downloadDir, ltServerUrl, ltNickname, ltAllowMemberControl,
+    downloadDir, mediaCacheDir, ltServerUrl, ltNickname, ltAllowMemberControl,
     downloadParallelism, downloadAutoFillMetadata, downloadEmbedLyrics,
     downloadFollowPlaybackQuality, downloadNeteaseQuality, downloadQqMusicQuality,
     downloadYoutubeQuality, downloadBiliQuality,
-    ltAutoPauseOnMemberChange, ltShareAudioLinks, volume, audioOutputDevice, playbackSpeed, playbackPitch, vinylEffectEnabled, audioEffects,
+    ltAutoPauseOnMemberChange, ltShareAudioLinks, volume, audioOutputDevice, audioExclusiveMode, playbackSpeed, playbackPitch, vinylEffectEnabled, audioEffects,
     loudnessGainMb, equalizerEnabled, equalizerPresetId, equalizerBands, desktopLyrics, showMenuBarLyrics,
     shortcutBindings, globalShortcutsEnabled,
   }

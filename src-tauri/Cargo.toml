@@ -1,25 +1,52 @@
 [package]
 name = "neri-player-desktop"
-version = "1.0.0"
-edition = "2021"
-license = "GPL-3.0-or-later"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
 # src/bin/ also provides sidecar binaries; without a default Tauri's bundler fails with
 # "failed to find main binary"
 default-run = "neri-player-desktop"
 
-[build-dependencies]
-tauri-build = { version = "2", features = [] }
-cc = "1"
+[workspace]
+# 领域 crate 位于 crates/；依赖方向与职责见 docs/implementation.md 与 config/quality/module-boundaries.json
+members = [".", "crates/*"]
+resolver = "2"
 
-[dependencies]
-tauri = { version = "2", features = ["protocol-asset", "tray-icon"] }
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace.dependencies]
+# 项目内部 crate
+neri-common = { path = "crates/neri-common" }
+neri-model = { path = "crates/neri-model" }
+neri-platform = { path = "crates/neri-platform" }
+neri-playback = { path = "crates/neri-playback" }
+neri-library = { path = "crates/neri-library" }
+neri-listentogether = { path = "crates/neri-listentogether" }
+neri-lanltw = { path = "crates/neri-lanltw" }
+neri-dnssd = { path = "crates/neri-dnssd" }
+neri-update = { path = "crates/neri-update", default-features = false }
+
+# 第三方依赖：版本集中声明，成员 crate 只引用需要的部分
+tauri = "2"
 tauri-plugin-opener = "2.5.4"
 tauri-plugin-store = "2"
 tauri-plugin-dialog = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
-reqwest = { version = "0.12", features = ["json", "cookies", "stream"] }
+# native-tls-alpn：HTTPS 默认 TLS 不带 ALPN 只能走 HTTP/1.1；开启后与 Android OkHttp 一样协商 HTTP/2
+# socks：自定义 SOCKS5 代理，reqwest 0.12 用 hyper-util 自带的 SOCKS 连接器，不引入新包
+reqwest = { version = "0.12", features = ["json", "cookies", "stream", "native-tls-alpn", "socks"] }
+# 识别 HTTP/2 流重置要 downcast 到 hyper 用的同一个 h2::Error；锁文件里已有同版本
+h2 = "0.4"
+http = "1"
+# 读出 reqwest 实际使用的系统代理主机，DoH 不能替它们解析；reqwest 默认已启用这两个 feature
+hyper-util = { version = "0.1", features = ["client-proxy", "client-proxy-system"] }
 cpal = "0.15"
 symphonia = { version = "0.5", features = ["aac", "flac", "isomp4", "mp3", "vorbis", "wav", "pcm", "adpcm"] }
 lofty = "0.21"
@@ -56,36 +83,118 @@ dirs-next = "2"
 prost = "0.13"
 flate2 = "1"
 zstd = "0.13"
+# 更新清单的 Ed25519 签名；锁文件里已有同版本
+ring = "0.17"
 rquickjs = { version = "0.14", default-features = false }
 quick-xml = "0.39"
 souvlaki = "0.7"
 raw-window-handle = "0.6"
 tokio-tungstenite = { version = "0.24", features = ["native-tls"] }
 futures-util = "0.3"
+mdns-sd = "0.22"
+if-addrs = "0.15"
+socket2 = "0.6"
 tauri-plugin-clipboard-manager = "2.3.2"
 tempfile = "3"
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 keyring = { version = "3", default-features = false, features = ["apple-native", "windows-native", "sync-secret-service"] }
 tauri-plugin-log = "2.9.0"
 tauri-plugin-single-instance = "2"
+# 开机自启：Windows Run 注册表、macOS LaunchAgent、Linux XDG autostart（tauri-plugin-autostart 也是用它）
+auto-launch = "0.6"
+# macOS 取当前用户 uid，向 launchd 查登录项是否被系统禁用
+libc = "0.2"
+# Linux 建托盘前探测 AppIndicator 库能否打开；与 libappindicator-sys 用同一版本，加载方式完全一致
+libloading = "0.7"
 rusqlite = { version = "0.40", features = ["bundled"] }
 tauri-plugin-global-shortcut = "2"
+webview2-com = "0.39"
+# 与 webview2-com 0.39 同版本，用来转换 WebView2 COM 接口
+windows-core = "0.62"
+winreg = "0.55"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Security", "Win32_Security_Cryptography", "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip", "Win32_Security_WinTrust", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+alsa = "0.9"
+# WASAPI 独占输出；与 cpal 0.15 同版本，不会引入第二份 windows crate
+windows = { version = "0.54", features = ["Win32_Media_Audio", "Win32_Foundation", "Win32_Devices_Properties", "Win32_Media_KernelStreaming", "Win32_Media_Multimedia", "Win32_System_Com_StructuredStorage", "Win32_System_Threading", "Win32_System_Variant"] }
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSResponder", "NSToolbar", "NSWindow", "NSView", "NSControl", "NSButton"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSGeometry", "NSNotification", "NSOperation", "NSString", "block2"] }
+# 监听标题栏视图的 frame 变化（红绿灯被 AppKit 复位时立即摆回）
+block2 = "0.6"
+cc = "1"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+neri-common.workspace = true
+neri-model.workspace = true
+neri-platform.workspace = true
+neri-playback.workspace = true
+neri-library.workspace = true
+neri-listentogether.workspace = true
+neri-lanltw.workspace = true
+neri-update = { workspace = true, features = ["client"] }
+# image-png: 歌词海报复制图片到剪贴板走 Image.fromBytes(PNG)，核心解码需要它
+tauri = { workspace = true, features = ["protocol-asset", "tray-icon", "image-png"] }
+tauri-plugin-opener.workspace = true
+tauri-plugin-store.workspace = true
+tauri-plugin-dialog.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+lofty.workspace = true
+md-5.workspace = true
+ecb.workspace = true
+hex.workspace = true
+base64.workspace = true
+url.workspace = true
+chrono.workspace = true
+parking_lot.workspace = true
+urlencoding.workspace = true
+regex.workspace = true
+sha2.workspace = true
+uuid.workspace = true
+# 听歌记录同步到网易云时，播放设备显示为本机名称
+whoami.workspace = true
+log.workspace = true
+dirs-next.workspace = true
+rquickjs.workspace = true
+raw-window-handle.workspace = true
+futures-util.workspace = true
+tauri-plugin-clipboard-manager.workspace = true
+tempfile.workspace = true
+image.workspace = true
+tauri-plugin-log.workspace = true
+tauri-plugin-single-instance.workspace = true
+auto-launch.workspace = true
+rusqlite.workspace = true
+tauri-plugin-global-shortcut.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-# 最小化时把 WebView2 控制器设为不可见；版本跟随 tauri 使用的 webview2-com
-webview2-com = "0.38"
+# 最小化时把 WebView2 控制器设为不可见、监听 WebView2 子进程失败；版本必须与 tauri（wry）用的 webview2-com 一致，
+# 否则拿到的 COM 接口类型对不上
+webview2-com.workspace = true
 # 读取系统强调色（跟随系统取色）
-winreg = "0.55"
-# 桌面歌词锁定时直接读鼠标左键状态，解锁不依赖穿透窗口能否收到点击
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+winreg.workspace = true
+# WebView2 子进程失败事件的参数要转成新版接口才能读到原因与退出码
+windows-core.workspace = true
+# 桌面歌词锁定时直接读鼠标左键状态，解锁不依赖穿透窗口能否收到点击；原生崩溃报告、启动时等待旧进程退出；
+# 核对自动下载的 WebView2 安装器是不是微软签名的
+windows-sys.workspace = true
+# 任务栏缩略图工具栏（ITaskbarList3 是 COM 接口，windows-sys 没有）；沿用工作区已有的 0.54
+windows = { workspace = true, features = ["Win32_Graphics_Gdi", "Win32_System_Com", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-# Reads alsa-lib device hints for human readable output labels; same version cpal uses
-alsa = "0.9"
+libloading.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSResponder", "NSToolbar", "NSWindow"] }
+objc2.workspace = true
+libc.workspace = true
+objc2-app-kit.workspace = true
+objc2-foundation.workspace = true
+block2.workspace = true
 
 [profile.dev.package.symphonia]
 opt-level = 2

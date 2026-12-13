@@ -12,12 +12,13 @@ async function plainModule(file) {
 
 async function functions(file, names, context) {
   const component = await readFile(new URL(`../src/${file}`, import.meta.url), 'utf8')
-  const script = component.match(/<script setup lang="ts">([\s\S]*?)<\/script>/)[1]
+  const script = file.endsWith('.vue') ? component.match(/<script setup lang="ts">([\s\S]*?)<\/script>/)[1] : component
   const parsed = ts.createSourceFile('view.ts', script, ts.ScriptTarget.ES2022, true)
   const source = names.map(name => {
     const node = parsed.statements.find(item => ts.isFunctionDeclaration(item) && item.name?.text === name)
     assert.ok(node, `missing actual menu handler ${file}:${name}`)
-    return node.getText(parsed)
+    // 纯 TS 模块里的处理函数是导出声明，去掉 export 后与组件内函数同样求值
+    return node.getText(parsed).replace(/^export\s+/, '')
   }).join('\n')
   const compiled = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
   return new Function(...Object.keys(context), `${compiled}; return { ${names.join(',')} }`)(...Object.values(context))
@@ -30,10 +31,13 @@ const routed = [], menus = [], played = []
 const event = { type: 'contextmenu' }
 const router = { push: route => routed.push(route) }
 const collectionMenuRef = { value: { open: (event, target) => menus.push(target) } }
-const library = await functions('views/LibraryView.vue', ['favoriteRoute', 'openFavorite', 'openFavoriteMenu'], {
-  router, collectionMenuRef, collectionWebUrl, ...bili,
+const favoriteLinks = await functions('components/library/favoriteLinks.ts', ['favoriteRoute', 'favoriteWebUrl', 'biliPlaylistWebUrl'], {
+  collectionWebUrl, ...bili,
   isArtistFavoriteSource: source => ['neteaseArtist', 'biliArtist', 'youtubeMusicArtist'].includes(source),
   favoriteArtistRoute: favorite => ({ name: 'fixture-artist', params: { id: favorite.browseId || favorite.id } }),
+})
+const library = await functions('views/LibraryView.vue', ['openFavorite', 'openFavoriteMenu'], {
+  router, collectionMenuRef, ...favoriteLinks,
   toast: { show() { assert.fail('valid favorite routes must not produce an error') } }, t: key => key,
 })
 for (const favorite of [
@@ -76,20 +80,47 @@ artist.openItem({}, video)
 artist.openCollectionMenu(event, {}, video)
 assert.deepEqual(played, [video, video], 'videos use track operations instead of collection routes')
 
-const shelf = await functions('views/ExploreView.vue', ['youtubeShelfTrack', 'youtubeShelfTarget', 'openYoutubeShelfMenu', 'goToYoutubeShelfItem'], {
-  router, collectionMenuRef, collectionWebUrl,
+const { homeFeedItemToTrack, youtubeHomeItemKind } = await plainModule('modules/youtube/youtubeHomeLayout.ts')
+const shelf = await functions('views/ExploreView.vue', ['youtubeShelfTarget', 'openYoutubeShelfMenu', 'goToYoutubeShelfItem'], {
+  router, collectionMenuRef, collectionWebUrl, homeFeedItemToTrack, youtubeHomeItemKind,
   trackMenuRef: { value: { open: (event, track) => played.push(track) } },
   player: { play: track => played.push(track) },
 })
-const song = { videoId: 'loaded', title: 'Song', subtitle: 'Artist', durationMs: 9000, coverUrl: '' }
-shelf.goToYoutubeShelfItem(song)
-shelf.openYoutubeShelfMenu(event, song)
+const song = { videoId: 'loaded', title: 'Song', subtitle: 'Song • Artist • 42 views', durationMs: 9000, coverUrl: '' }
+shelf.goToYoutubeShelfItem(song, 'Shelf')
+shelf.openYoutubeShelfMenu(event, song, 'Shelf')
 assert.deepEqual(played.at(-1), played.at(-2), 'shelf clicks and menus share complete track metadata')
 assert.equal(played.at(-1).durationMs, 9000)
+assert.deepEqual([played.at(-1).artist, played.at(-1).album], ['Artist', 'Shelf'], 'shelf songs split the subtitle like the home feed')
 const shelfArtist = { browseId: 'UCdemo', pageType: 'MUSIC_PAGE_TYPE_ARTIST', title: 'Artist', subtitle: '', coverUrl: '' }
-shelf.goToYoutubeShelfItem(shelfArtist)
-shelf.openYoutubeShelfMenu(event, shelfArtist)
+shelf.goToYoutubeShelfItem(shelfArtist, 'Shelf')
+shelf.openYoutubeShelfMenu(event, shelfArtist, 'Shelf')
 assert.equal(routed.at(-1).name, 'youtube-artist', 'artist shelf cards open the artist page')
 assert.deepEqual(menus.at(-1).route, routed.at(-1), 'artist shelf clicks and menus share their destination')
 assert.equal(menus.at(-1).webUrl, 'https://music.youtube.com/channel/UCdemo')
+const exploreResults = await functions('views/ExploreView.vue', ['collectionName', 'collectionRoute', 'openCollection', 'openResultMenu'], {
+  router, collectionMenuRef, collectionWebUrl, ...bili, biliPlaylistWebUrl: favoriteLinks.biliPlaylistWebUrl,
+  t: (key, values) => `${key}:${values?.id}`,
+  songToTrack: item => item, trackMenuRef: { value: { open: () => assert.fail('collections use the collection menu') } },
+})
+// 合集分享链接解析出的合集按 UP 主空间归档打开，普通收藏夹仍走收藏夹详情
+const season = { kind: 'playlist', platform: 'bilibili', id: '3001', name: '合集', cover_url: 'https://i0.hdslb.com/s.jpg', track_count: 9, subtitle: 'UP', collection_mid: 43 }
+exploreResults.openCollection(season)
+exploreResults.openResultMenu(event, season)
+assert.deepEqual(routed.at(-1), {
+  name: 'bili-playlist', params: { mediaId: '3001' },
+  query: { kind: 'collection', mid: '43', name: '合集', cover: 'https://i0.hdslb.com/s.jpg', count: '9', uploader: 'UP' },
+})
+assert.deepEqual(menus.at(-1).route, routed.at(-1))
+assert.equal(menus.at(-1).webUrl, 'https://space.bilibili.com/43/lists/3001?type=season')
+// 合集元数据缺名称时详情页要有兜底名，否则收藏按钮一直不可用；普通收藏夹不起兜底名
+exploreResults.openCollection({ ...season, name: '' })
+assert.equal(routed.at(-1).query.name, 'explore.link_bili_playlist_fallback:3001')
+assert.equal(exploreResults.collectionName({ ...season, name: '' }), 'explore.link_bili_playlist_fallback:3001')
+assert.equal(exploreResults.collectionName({ ...season, collection_mid: undefined, name: '' }), '')
+const folder = { kind: 'playlist', platform: 'bilibili', id: '99', name: '收藏夹', cover_url: null, track_count: 1, subtitle: '' }
+exploreResults.openCollection(folder)
+exploreResults.openResultMenu(event, folder)
+assert.deepEqual(routed.at(-1), { name: 'bili-playlist', params: { mediaId: '99' } })
+assert.equal(menus.at(-1).webUrl, 'https://www.bilibili.com/medialist/detail/ml99')
 console.log('favorite, creator and discovery collection menu routing tests passed')

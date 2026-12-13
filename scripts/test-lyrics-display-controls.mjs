@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises'
 import * as vue from 'vue'
 import { compileScript, parse } from 'vue/compiler-sfc'
 import ts from 'typescript'
+import { format } from './bili-subtitle-test-loader.mjs'
 
 const source = await readFile(new URL('../src/components/LyricsView.vue', import.meta.url), 'utf8')
 const script = compileScript(parse(source).descriptor, {
@@ -97,7 +98,9 @@ async function mount({ lyrics = richLyrics, settingOverrides = {} } = {}) {
   })
   const clipboardWrites = []
   const menu = {}
+  const share = {}
   const dependencies = {
+    '@/modules/lyrics/lyricsFormat': format,
     vue,
     '@amll-core/lyric-player/dom/index.ts': { DomLyricPlayer: FakeDomLyricPlayer },
     '@/stores/settings': { useSettingsStore: () => settings },
@@ -114,6 +117,10 @@ async function mount({ lyrics = richLyrics, settingOverrides = {} } = {}) {
     } },
     '@/utils/frameLoop': { scheduleFrame, cancelFrame },
     '@/utils/contextMenu': { createContextMenuItem: (label, options) => ({ label, ...options }) },
+    '@/components/LyricShareDialog.vue': { default: {
+      props: ['open', 'lines', 'initialIndex'], emits: ['update:open'], inheritAttrs: false,
+      setup(props) { share.props = props; return () => null },
+    } },
   }
   const component = new Function(
     'require', 'exports', 'document', 'window', 'performance', 'requestAnimationFrame',
@@ -159,7 +166,7 @@ async function mount({ lyrics = richLyrics, settingOverrides = {} } = {}) {
   }
   return {
     settings, player, props, clock, seekEvents, settle, button, findButton, findControls,
-    host, menu, clipboardWrites, find,
+    host, menu, share, clipboardWrites, find,
     async controlsContextMenu() {
       const controls = findControls()
       assert.ok(controls, 'available controls must exist before hiding')
@@ -207,6 +214,12 @@ async function mount({ lyrics = richLyrics, settingOverrides = {} } = {}) {
     assertPressed(translation, romanization) {
       assert.equal(String(button('show_translation').props['aria-pressed']), String(translation))
       assert.equal(String(button('show_romanization').props['aria-pressed']), String(romanization))
+      // 按钮文字固定为「译文 / 音译」，状态只靠高亮表达；悬停提示说明点击后的效果
+      const label = node => (node.children ?? []).map(child => child.text ?? '').filter(Boolean)
+      assert.ok(label(button('show_translation')).includes('lyrics.translation_chip'), 'translation chip keeps a fixed label')
+      assert.ok(label(button('show_romanization')).includes('lyrics.romanization_chip'), 'romanization chip keeps a fixed label')
+      assert.equal(button('show_translation').props.title, translation ? 'lyrics.hide_translation' : 'settings.show_translation')
+      assert.equal(button('show_romanization').props.title, romanization ? 'lyrics.hide_romanization' : 'settings.show_romanization')
     },
     assertAvailable(translation, romanization) {
       assert.equal(Boolean(findButton('show_translation')), translation, 'translation button availability must follow the source lyrics')
@@ -252,6 +265,7 @@ function assertLyricMenu(menu, x, y, displayItem = null) {
   assertMenu(menu, x, y, [
     { id: 'copy-line', label: 'lyrics.copy_line' },
     { id: 'copy-all', label: 'lyrics.copy_all' },
+    { id: 'select-lines', label: 'lyrics.select_lines' },
     { id: 'seek', label: 'lyrics.seek_here' },
     ...(displayItem ? [displayItem] : []),
   ])
@@ -309,6 +323,33 @@ await test('display buttons independently toggle translation and line and word r
   } finally { r.stop() }
 })
 
+await test('enabling translations explains missing segments and clears the notice on a translated line or song switch', async () => {
+  const r = await mount({ lyrics: [
+    { startMs: 0, durationMs: 6000, text: 'Original only', words: [] },
+    { startMs: 6000, durationMs: 2000, text: 'Bilingual', translation: '双语', words: [] },
+  ] })
+  const notice = () => r.find(node => node.props?.role === 'status')
+  try {
+    r.props.isPlaying = false; await r.settle()
+    await r.click('show_translation')
+    assert.ok(notice())
+    assert.equal(r.player.lines[0].translatedLyric, '')
+    assert.equal(r.player.lines[1].translatedLyric, '双语')
+    r.assertPlaybackUnchanged()
+    await r.click('show_translation'); assert.equal(notice(), undefined)
+    await r.click('show_translation'); assert.ok(notice())
+    r.clock.value = 6000; await r.settle(); assert.equal(notice(), undefined)
+    await r.click('show_translation'); await r.click('show_translation')
+    assert.equal(notice(), undefined)
+    r.clock.value = 9000; await r.settle()
+    await r.click('show_translation'); await r.click('show_translation'); assert.ok(notice())
+    r.props.lyrics = [{ startMs: 0, durationMs: 30000, text: 'New song', words: [] }]
+    await r.settle()
+    assert.equal(notice(), undefined)
+    r.assertAvailable(false, false)
+  } finally { r.stop() }
+})
+
 await test('external display setting changes update pressed states and AMLL content', async () => {
   const r = await mount({ settingOverrides: { showTranslation: true } })
   try {
@@ -337,6 +378,9 @@ const wordRomanLine = {
 
 for (const [name, lyrics, translation, romanization] of [
   ['translation only', [{ ...plainLine, translation: ' Translation ' }], true, false],
+  ['duplicate translation', [{ ...plainLine, translation: ' PLAIN, lyric! ' }], false, false],
+  ['punctuation placeholder', [{ ...plainLine, translation: ' / … ♪ ' }], false, false],
+  ['duplicate word-only translation', [{ ...wordRomanLine, text: '', translation: '歌词' }], false, true],
   ['line romanization only', [{ ...plainLine, roman: ' Romanization ' }], false, true],
   ['word romanization only', [wordRomanLine], false, true],
   ['no auxiliary lyrics', [plainLine], false, false],
@@ -505,6 +549,22 @@ await test('host context menus restore hidden controls only when the show action
     r.assertAvailable(true, true)
     assert.equal(r.menu.props.open, false)
     r.assertPlaybackUnchanged()
+  } finally { r.stop() }
+})
+
+await test('select-lines menu action opens the share dialog on the right-clicked line only', async () => {
+  const r = await mount({ lyrics: [plainLine, plainLine, plainLine] })
+  try {
+    assert.equal(r.share.props.open, false, 'dialog stays closed until the action is chosen')
+    await r.lineContextMenu({ lineIndex: 1 })
+    assertLyricMenu(r.menu, 240, 320)
+    await r.selectMenu('select-lines')
+    assert.equal(r.share.props.open, true)
+    assert.equal(r.share.props.initialIndex, 1)
+    assert.deepEqual(r.share.props.lines.map(line => line.index), [0, 1, 2])
+    assert.deepEqual(r.clipboardWrites, [], 'opening the picker must not touch the clipboard')
+    assert.deepEqual(r.seekEvents, [], 'opening the picker must not seek')
+    assert.equal(r.menu.props.open, false, 'the lyric menu closes after the action')
   } finally { r.stop() }
 })
 

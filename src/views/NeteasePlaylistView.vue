@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { filterAndRank, trackSearchTokens } from '@/modules/search/textMatcher'
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, type Ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { usePlayerStore, type TrackInfo } from '@/stores/player'
 import { useAuthStore } from '@/stores/auth'
@@ -9,8 +9,10 @@ import { useDelayedFlag } from '@/composables/useDelayedFlag'
 import { useI18n } from 'vue-i18n'
 import { invoke } from '@tauri-apps/api/core'
 import AddToPlaylistDialog from '@/components/AddToPlaylistDialog.vue'
+import TrackListHeader from '@/components/library/TrackListHeader.vue'
 import BilibiliCoverImage from '@/components/BilibiliCoverImage.vue'
 import ContextMenu from '@/components/ui/ContextMenu.vue'
+import ExpandableText from '@/components/ui/ExpandableText.vue'
 import TrackSelectionToolbar from '@/components/TrackSelectionToolbar.vue'
 import LocateTrackFab from '@/components/LocateTrackFab.vue'
 import { useTrackSelection } from '@/composables/useTrackSelection'
@@ -28,10 +30,16 @@ import {
   writePlaylistDetailCache,
 } from '@/modules/library/playlistDetailCache'
 import { recordPlaylistOpen } from '@/modules/library/playlistUsage'
+import { usePlaylistFavorite } from '@/composables/usePlaylistFavorite'
 import { formatTrackDuration as formatDuration } from '@/utils/timeFormat'
+import { asArray, asRecord, dig } from '@/utils/json'
 import { resolveNeteaseCover } from '@/utils/neteaseCover'
+import { formatStorageSize } from '@/utils/storage'
+import { canQueueNeteaseCloudTracks, neteaseCloudCoverUrl } from '@/modules/netease/cloudSongs'
+import { onNeteaseAccountChanged, useNeteaseCloudSongs } from '@/composables/useNeteaseCloudSongs'
 
-const props = defineProps<{ isAlbum?: boolean }>()
+// 云盘不是歌单，但展示与操作对齐歌单详情（对齐 Android NeteaseCloudScreen），复用这个页面
+const props = defineProps<{ isAlbum?: boolean; isCloud?: boolean }>()
 const route = useRoute()
 const router = useRouter()
 const player = usePlayerStore()
@@ -40,10 +48,13 @@ const auth = useAuthStore()
 const downloadStore = useDownloadStore()
 const { t, locale } = useI18n()
 
-const isLoading = ref(true)
+const cloud = useNeteaseCloudSongs()
+// 页面开着时换了网易云账号，不能继续显示、操作上一个账号的云盘
+if (props.isCloud) onNeteaseAccountChanged(() => void cloud.switchAccount())
+const isLoading: Ref<boolean> = props.isCloud ? cloud.loading : ref(true)
 // 慢加载才显示 spinner，避免快速加载时一闪而过（UI-016）
 const isLoadingSlow = useDelayedFlag(isLoading)
-const error = ref<string | null>(null)
+const error: Ref<string | null> = props.isCloud ? cloud.error : ref<string | null>(null)
 const playlistName = ref('')
 const coverUrl = ref('')
 const trackCount = ref(0)
@@ -52,7 +63,28 @@ const description = ref('')
 const creator = ref('')
 const searchQuery = ref('')
 
-const tracks = ref<TrackInfo[]>([])
+const tracks: Ref<TrackInfo[]> = props.isCloud ? cloud.tracks : ref<TrackInfo[]>([])
+// 云盘翻页没完成时列表只是前缀，整列播放会把队列截断
+const canPlayWholeList = computed(() => !props.isCloud || canQueueNeteaseCloudTracks(tracks.value.length > 0, cloud.incomplete.value))
+const {
+  incomplete: cloudIncomplete, loadingMore: cloudLoadingMore, refreshing: cloudRefreshing,
+  loginRequired: cloudLoginRequired, failed: cloudFailed,
+} = cloud
+const cloudBusy = computed(() => isLoading.value || cloudRefreshing.value || cloudLoadingMore.value)
+const cloudStatusText = computed(() => {
+  if (cloudLoadingMore.value) return t('library.netease_cloud_loading_more')
+  if (cloudRefreshing.value) return t('library.cloud_refreshing')
+  if (cloudIncomplete.value) return t('library.netease_cloud_incomplete_hint')
+  return cloudFailed.value ? t('library.cloud_refresh_failed') : ''
+})
+const heroCoverUrl = computed(() => (props.isCloud ? neteaseCloudCoverUrl(tracks.value) : coverUrl.value))
+const cloudSummary = computed(() => (cloud.maxBytes.value > 0
+  ? t('library.netease_cloud_summary', {
+      count: cloud.totalCount.value,
+      used: formatStorageSize(cloud.usedBytes.value),
+      max: formatStorageSize(cloud.maxBytes.value),
+    })
+  : t('player.track_count', { count: cloud.totalCount.value })))
 
 interface NeteaseDetailCache {
   playlistName: string
@@ -85,6 +117,29 @@ function saveDetailCache(cacheKey: string) {
     tracks: tracks.value,
   })
 }
+
+// 收藏歌单（对齐 Android 详情页顶栏的收藏按钮）
+// 后端补全曲目有批次失败时只拿到一部分，这种结果不能当收藏快照
+const detailIncomplete = ref(false)
+const favoriteReady = computed(() => !props.isCloud && !error.value && !detailIncomplete.value && !!playlistName.value)
+const {
+  isFavorite: isFavoritePlaylist,
+  busy: favoriteBusy,
+  toggle: toggleFavorite,
+  syncLoaded: syncFavorite,
+} = usePlaylistFavorite(
+  () => (favoriteReady.value
+    ? {
+        source: props.isAlbum ? 'neteaseAlbum' : 'netease',
+        id: String(route.params.id),
+        name: playlistName.value,
+        coverUrl: coverUrl.value,
+        trackCount: trackCount.value || tracks.value.length,
+        subtitle: creator.value || undefined,
+      }
+    : null),
+  () => tracks.value,
+)
 
 const filteredTracks = computed(() => filterAndRank(searchQuery.value, tracks.value, trackSearchTokens))
 
@@ -139,6 +194,11 @@ function formatTotalDuration(ms: number): string {
 }
 
 async function loadDetail() {
+  if (props.isCloud) {
+    playlistName.value = t('library.netease_cloud_title')
+    await cloud.reload()
+    return
+  }
   const id = Number(route.params.id)
   if (!id) return
 
@@ -149,6 +209,7 @@ async function loadDetail() {
   )
   isLoading.value = true
   error.value = null
+  detailIncomplete.value = false
   const cached = previewCachedDetail<NeteaseDetailCache>(cacheKey, (detail) => {
     applyDetailCache(detail)
     isLoading.value = false
@@ -156,10 +217,10 @@ async function loadDetail() {
 
   try {
     if (props.isAlbum) {
-      const data = await invoke<any>('get_album_detail', { albumId: id })
+      const data = await invoke<unknown>('get_album_detail', { albumId: id })
       cached.markFresh()
-      const album = data?.album || {}
-      playlistName.value = album.name || ''
+      const album = asRecord(dig(data, 'album')) ?? {}
+      playlistName.value = String(album.name || '')
       const albumCover = resolveNeteaseCover(
         album.picUrl,
         album.blurPicUrl,
@@ -168,48 +229,50 @@ async function loadDetail() {
         album.pic,
       )
       coverUrl.value = albumCover
-      description.value = album.description || ''
-      creator.value = album.artist?.name || ''
+      description.value = String(album.description || '')
+      creator.value = String(dig(album, 'artist', 'name') || '')
 
-      const songs = data?.songs || []
-      tracks.value = songs.map((s: any) => ({
-        id: `netease:${s.id}`,
-        title: s.name || '',
-        artist: (s.ar || []).map((a: any) => a.name).join(', '),
-        album: s.al?.name || album.name || '',
-        durationMs: s.dt || 0,
+      tracks.value = asArray(dig(data, 'songs')).map(s => ({
+        id: `netease:${String(dig(s, 'id'))}`,
+        title: String(dig(s, 'name') || ''),
+        artist: asArray(dig(s, 'ar')).map(a => dig(a, 'name')).join(', '),
+        album: String(dig(s, 'al', 'name') || album.name || ''),
+        durationMs: Number(dig(s, 'dt')) || 0,
         // 专辑曲目 al.picUrl 常为空，回退到专辑封面
-        coverUrl: resolveNeteaseCover(s.al?.picUrl, s.al?.pic, albumCover) || albumCover,
+        coverUrl: resolveNeteaseCover(dig(s, 'al', 'picUrl'), dig(s, 'al', 'pic'), albumCover) || albumCover,
         audioUrl: '',
       }))
       trackCount.value = tracks.value.length
     } else {
-      const data = await invoke<any>('get_netease_playlist_detail', { playlistId: id })
+      const data = await invoke<unknown>('get_netease_playlist_detail', { playlistId: id })
       cached.markFresh()
-      const pl = data?.playlist || {}
-      playlistName.value = pl.name || ''
+      detailIncomplete.value = dig(data, '_neriTracksIncomplete') === true
+      const pl = asRecord(dig(data, 'playlist')) ?? {}
+      playlistName.value = String(pl.name || '')
       coverUrl.value = resolveNeteaseCover(pl.coverImgUrl, pl.picUrl, pl.cover)
-      trackCount.value = pl.trackCount || 0
-      playCount.value = pl.playCount || 0
-      description.value = pl.description || ''
-      creator.value = pl.creator?.nickname || ''
+      trackCount.value = Number(pl.trackCount) || 0
+      playCount.value = Number(pl.playCount) || 0
+      description.value = String(pl.description || '')
+      creator.value = String(dig(pl, 'creator', 'nickname') || '')
 
-      const songs = pl.tracks || []
-      tracks.value = songs.map((s: any) => ({
-        id: `netease:${s.id}`,
-        title: s.name || '',
-        artist: (s.ar || []).map((a: any) => a.name).join(', '),
-        album: s.al?.name || '',
-        durationMs: s.dt || 0,
-        coverUrl: resolveNeteaseCover(s.al?.picUrl, s.al?.pic),
+      tracks.value = asArray(pl.tracks).map(s => ({
+        id: `netease:${String(dig(s, 'id'))}`,
+        title: String(dig(s, 'name') || ''),
+        artist: asArray(dig(s, 'ar')).map(a => dig(a, 'name')).join(', '),
+        album: String(dig(s, 'al', 'name') || ''),
+        durationMs: Number(dig(s, 'dt')) || 0,
+        coverUrl: resolveNeteaseCover(dig(s, 'al', 'picUrl'), dig(s, 'al', 'pic')),
         audioUrl: '',
       }))
     }
-    saveDetailCache(cacheKey)
+    // 缓存不记完整性：残缺结果写进去，下次预览会被当成完整列表拿去收藏
+    if (!detailIncomplete.value) saveDetailCache(cacheKey)
     recordOpen()
-  } catch (e: any) {
+    // 离场动画期间旧页面还活着，route 已指向新歌单：只在仍停留在本歌单时刷新收藏
+    if (Number(route.params.id) === id && !detailIncomplete.value) syncFavorite()
+  } catch (e) {
     if (await cached.shown()) recordOpen()
-    else error.value = e?.toString() || t('player.load_failed')
+    else error.value = String(e ?? '') || t('player.load_failed')
   } finally {
     isLoading.value = false
   }
@@ -226,21 +289,23 @@ function recordOpen() {
 }
 
 function playAll() {
-  if (tracks.value.length === 0) return
+  if (tracks.value.length === 0 || !canPlayWholeList.value) return
   player.playAll(tracks.value)
 }
 
 function shufflePlay() {
-  if (tracks.value.length === 0) return
+  if (tracks.value.length === 0 || !canPlayWholeList.value) return
   player.shufflePlay(tracks.value)
 }
 
-function playTrack(track: TrackInfo, index: number) {
+function playTrack(track: TrackInfo) {
   if (selectionMode.value) {
     toggleSelected(track.id)
     return
   }
-  player.playAll(filteredTracks.value, track.id)
+  // 搜索只用来定位歌曲：点击后仍按完整列表排队，从这首开始播放，不把队列缩成搜索结果
+  if (!canPlayWholeList.value) return
+  player.playAll(tracks.value, track.id)
 }
 
 function playSelected() {
@@ -424,7 +489,7 @@ onMounted(() => {
 
 <template>
   <div ref="viewRef" class="detail-view" @scroll="onTrackListScroll">
-    <header class="detail-header">
+    <header class="detail-header" data-tauri-drag-region>
       <button class="back-btn" @click="router.back()">
         <span class="material-symbols-rounded">arrow_back</span>
       </button>
@@ -446,6 +511,12 @@ onMounted(() => {
       </template>
     </div>
 
+    <div v-else-if="isCloud && cloudLoginRequired" class="state-center">
+      <span class="material-symbols-rounded" style="font-size: 48px; opacity: 0.3">cloud_off</span>
+      <p>{{ t('library.netease_cloud_login_required') }}</p>
+      <p class="cloud-hint">{{ t('library.netease_cloud_login_hint') }}</p>
+    </div>
+
     <!-- 错误状态 -->
     <div v-else-if="error" class="state-center">
       <span class="material-symbols-rounded" style="font-size: 48px; opacity: 0.3">error</span>
@@ -457,26 +528,49 @@ onMounted(() => {
       <!-- 歌单 / 专辑 信息头 -->
       <div class="detail-hero">
         <div class="hero-cover">
-          <BilibiliCoverImage v-if="coverUrl" :src="coverUrl">
-            <span class="material-symbols-rounded filled" style="font-size: 48px; opacity: 0.3">queue_music</span>
+          <BilibiliCoverImage v-if="heroCoverUrl" :src="heroCoverUrl">
+            <span class="material-symbols-rounded filled" style="font-size: 48px; opacity: 0.3">{{ isCloud ? 'cloud' : 'queue_music' }}</span>
           </BilibiliCoverImage>
-          <span v-else class="material-symbols-rounded filled" style="font-size: 48px; opacity: 0.3">queue_music</span>
+          <span v-else class="material-symbols-rounded filled" style="font-size: 48px; opacity: 0.3">{{ isCloud ? 'cloud' : 'queue_music' }}</span>
         </div>
         <div class="hero-info">
           <h1 class="hero-title">{{ playlistName }}</h1>
           <p v-if="creator" class="hero-creator">{{ creator }}</p>
-          <p class="hero-meta">
+          <p v-if="isCloud" class="hero-meta">{{ cloudSummary }}</p>
+          <p v-else class="hero-meta">
             {{ t('player.track_count', { count: trackCount }) }} · {{ totalDuration }}
             <span v-if="playCount"> · {{ formatPlayCount(playCount) }}</span>
           </p>
-          <p v-if="description" class="hero-desc">{{ description }}</p>
+          <ExpandableText v-if="description" class="hero-desc" :text="description" :lines="2" />
           <div class="hero-actions">
-            <button class="play-all-btn" @click="playAll">
+            <button class="play-all-btn" :disabled="!canPlayWholeList" @click="playAll">
               <span class="material-symbols-rounded filled">play_arrow</span>
               {{ t('player.play_all') }}
             </button>
-            <button class="hero-icon-btn" :title="t('player.shuffle_play')" @click="shufflePlay">
+            <button
+              v-if="!isCloud"
+              class="hero-icon-btn favorite-btn"
+              :class="{ active: isFavoritePlaylist }"
+              :disabled="favoriteBusy || !favoriteReady"
+              :title="t(isFavoritePlaylist ? 'library.unfavorite_playlist' : 'library.favorite_playlist')"
+              :aria-label="t(isFavoritePlaylist ? 'library.unfavorite_playlist' : 'library.favorite_playlist')"
+              :aria-pressed="isFavoritePlaylist"
+              @click="toggleFavorite"
+            >
+              <span class="material-symbols-rounded" :class="{ filled: isFavoritePlaylist }">favorite</span>
+            </button>
+            <button class="hero-icon-btn" :title="t('player.shuffle_play')" :disabled="!canPlayWholeList" @click="shufflePlay">
               <span class="material-symbols-rounded">shuffle</span>
+            </button>
+            <button
+              v-if="isCloud"
+              class="hero-icon-btn"
+              :title="t('library.netease_cloud_refresh')"
+              :aria-label="t('library.netease_cloud_refresh')"
+              :disabled="cloudBusy"
+              @click="loadDetail"
+            >
+              <span class="material-symbols-rounded">refresh</span>
             </button>
             <button class="hero-icon-btn" :title="t('common.multi_select')" @click="enterSelectionMode()">
               <span class="material-symbols-rounded">checklist</span>
@@ -488,9 +582,21 @@ onMounted(() => {
         </div>
       </div>
 
+      <div v-if="isCloud && cloudStatusText" class="cloud-status" role="status">
+        <span class="material-symbols-rounded" :class="{ 'cloud-status-spin': cloudLoadingMore || cloudRefreshing }">
+          {{ cloudLoadingMore || cloudRefreshing ? 'progress_activity' : 'info' }}
+        </span>
+        <span class="cloud-status-text">{{ cloudStatusText }}</span>
+        <button v-if="!cloudBusy" class="retry-btn" @click="loadDetail">{{ t('player.retry') }}</button>
+      </div>
+
       <!-- 歌曲列表 -->
       <div v-if="filteredTracks.length === 0" class="state-center">
-        <p>{{ searchQuery.trim() && tracks.length > 0 ? t('player.no_results') : t('player.empty_playlist') }}</p>
+        <template v-if="isCloud && !searchQuery.trim()">
+          <p>{{ t('library.netease_cloud_empty') }}</p>
+          <p class="cloud-hint">{{ t('library.netease_cloud_empty_hint') }}</p>
+        </template>
+        <p v-else>{{ searchQuery.trim() && tracks.length > 0 ? t('player.no_results') : t('player.empty_playlist') }}</p>
       </div>
       <div v-else>
         <TrackSelectionToolbar
@@ -506,6 +612,7 @@ onMounted(() => {
           @download="downloadSelected"
           @exit="leaveSelectionMode"
         />
+        <TrackListHeader album more />
         <div class="track-list">
         <div
           v-for="(track, index) in visibleTracks"
@@ -513,8 +620,8 @@ onMounted(() => {
           class="track-item"
           :class="{ active: player.currentTrack?.id === track.id, selected: selectionMode && selectedIds.has(track.id), 'selection-mode': selectionMode }"
           :data-track-key="track.id"
-          @click="onTrackClick($event, () => playTrack(track, index), selectionMode)"
-          @dblclick="onTrackDoubleClick($event, () => playTrack(track, index), selectionMode)"
+          @click="onTrackClick($event, () => playTrack(track), selectionMode)"
+          @dblclick="onTrackDoubleClick($event, () => playTrack(track), selectionMode)"
           @pointerenter="player.prefetchIntent(track)"
           @focusin="player.prefetchIntent(track)"
           @contextmenu.prevent.stop="openTrackContextMenu($event, track)"
@@ -536,8 +643,9 @@ onMounted(() => {
           </div>
           <div class="track-info">
             <div class="track-title">{{ track.title }}</div>
-            <div class="track-meta">{{ track.artist }}<template v-if="track.album"> · {{ track.album }}</template></div>
+            <div class="track-meta">{{ track.artist }}<span v-if="track.album" class="track-meta-album"> · {{ track.album }}</span></div>
           </div>
+          <div class="track-album">{{ track.album }}</div>
           <div class="track-duration">{{ formatDuration(track.durationMs) }}</div>
           <button v-if="!selectionMode" class="track-more" @click.stop="openTrackMenu($event, track)">
             <span class="material-symbols-rounded">more_vert</span>
@@ -574,6 +682,33 @@ onMounted(() => {
 
 <style scoped lang="scss">
 @use '@/styles/detail-view.scss' as *;
+
+.play-all-btn:disabled { opacity: 0.45; cursor: default; filter: none; box-shadow: none; }
+
+.cloud-hint {
+  max-width: 360px;
+  text-align: center;
+  font-size: var(--fs-13);
+  opacity: 0.8;
+}
+
+.cloud-status {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 12px;
+  padding: 10px 14px;
+  border-radius: var(--radius-lg);
+  background: var(--md-surface-container);
+  color: var(--md-on-surface-variant);
+  font-size: var(--fs-13);
+
+  .material-symbols-rounded { font-size: 20px; }
+  .cloud-status-text { flex: 1; min-width: 0; }
+  .retry-btn { padding: 6px 16px; font-size: var(--fs-13); }
+}
+
+.cloud-status-spin { animation: spin 1s linear infinite; }
 
 .track-more {
   width: 32px;

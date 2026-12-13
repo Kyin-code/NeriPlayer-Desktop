@@ -7,6 +7,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { usePlayerStore, type TrackInfo } from '@/stores/player'
 import { useTrackActivation } from '@/composables/useTrackActivation'
 import BilibiliCoverImage from '@/components/BilibiliCoverImage.vue'
+import ExpandableText from '@/components/ui/ExpandableText.vue'
 import TrackContextMenu from '@/components/TrackContextMenu.vue'
 import CollectionContextMenu from '@/components/CollectionContextMenu.vue'
 import { collectionWebUrl } from '@/utils/collectionLinks'
@@ -17,6 +18,7 @@ import {
 } from '@/modules/library/playlistDetailCache'
 import { formatTrackDuration as formatDuration } from '@/utils/timeFormat'
 import { resolveNeteaseCover, resolveNeteaseCoverSized } from '@/utils/neteaseCover'
+import { asArray, asRecord, dig } from '@/utils/json'
 import { createLogger } from '@/utils/logger'
 import { useToastStore } from '@/stores/toast'
 import { useArtistFavorite } from '@/modules/library/favoriteArtistState'
@@ -100,9 +102,15 @@ function onViewScroll(e: Event) {
   }
 }
 
-function parseHeader(raw: any): ArtistHeader {
-  const artist = raw?.data?.artist || raw?.artist || {}
-  const aliasList = Array.isArray(artist.alias) ? artist.alias.filter(Boolean) : []
+/** 专辑发行时间（毫秒时间戳）转年份，缺省为空 */
+function publishYear(value: unknown): string {
+  if (!value || (typeof value !== 'number' && typeof value !== 'string')) return ''
+  return String(new Date(value).getFullYear())
+}
+
+function parseHeader(raw: unknown): ArtistHeader {
+  const artist = asRecord(dig(raw, 'data', 'artist') || dig(raw, 'artist')) ?? {}
+  const aliasList = asArray(artist.alias).filter(Boolean)
   return {
     name: String(artist.name || route.query.name || ''),
     alias: aliasList.join(' / ') || String(route.query.subtitle || ''),
@@ -136,9 +144,9 @@ async function load() {
   try {
     // 头部/歌曲/专辑并行加载 (对齐 Android loadInitial)
     const [detailRes, songsRes, albumsRes] = await Promise.allSettled([
-      invoke<any>('get_netease_artist_detail', { artistId: id }),
-      invoke<any>('get_netease_artist_songs', { artistId: id }),
-      invoke<any>('get_netease_artist_albums', { artistId: id }),
+      invoke<unknown>('get_netease_artist_detail', { artistId: id }),
+      invoke<unknown>('get_netease_artist_songs', { artistId: id }),
+      invoke<unknown>('get_netease_artist_albums', { artistId: id }),
     ])
     cached.markFresh()
     if (request !== generation) return
@@ -150,29 +158,27 @@ async function load() {
     }
 
     if (songsRes.status === 'fulfilled') {
-      const songs = songsRes.value?.songs || []
-      tracks.value = songs.map((s: any) => ({
-        id: `netease:${s.id}`,
-        title: s.name || '',
-        artist: (s.ar || []).map((a: any) => a.name).join(', '),
-        album: s.al?.name || '',
-        durationMs: s.dt || 0,
-        coverUrl: resolveNeteaseCover(s.al?.picUrl, s.al?.pic),
+      tracks.value = asArray(dig(songsRes.value, 'songs')).map(s => ({
+        id: `netease:${String(dig(s, 'id'))}`,
+        title: String(dig(s, 'name') || ''),
+        artist: asArray(dig(s, 'ar')).map(a => dig(a, 'name')).join(', '),
+        album: String(dig(s, 'al', 'name') || ''),
+        durationMs: Number(dig(s, 'dt')) || 0,
+        coverUrl: resolveNeteaseCover(dig(s, 'al', 'picUrl'), dig(s, 'al', 'pic')),
         audioUrl: '',
       }))
       renderCount.value = Math.min(RENDER_CHUNK, tracks.value.length)
     }
 
     if (albumsRes.status === 'fulfilled') {
-      const rawAlbums = albumsRes.value?.hotAlbums || []
-      albums.value = rawAlbums
-        .filter((al: any) => al?.id && al?.name)
-        .map((al: any) => ({
-          id: Number(al.id),
-          name: String(al.name),
-          coverUrl: resolveNeteaseCover(al.picUrl, al.blurPicUrl, al.pic),
-          publishYear: al.publishTime ? String(new Date(al.publishTime).getFullYear()) : '',
-          size: Number(al.size) || 0,
+      albums.value = asArray(dig(albumsRes.value, 'hotAlbums'))
+        .filter(al => dig(al, 'id') && dig(al, 'name'))
+        .map(al => ({
+          id: Number(dig(al, 'id')),
+          name: String(dig(al, 'name')),
+          coverUrl: resolveNeteaseCover(dig(al, 'picUrl'), dig(al, 'blurPicUrl'), dig(al, 'pic')),
+          publishYear: publishYear(dig(al, 'publishTime')),
+          size: Number(dig(al, 'size')) || 0,
         }))
     }
 
@@ -188,9 +194,9 @@ async function load() {
         albums: albums.value,
       })
     }
-  } catch (e: any) {
+  } catch (e) {
     if (request !== generation) return
-    if (!(await cached.shown())) error.value = e?.toString() || t('player.load_failed')
+    if (!(await cached.shown())) error.value = String(e ?? '') || t('player.load_failed')
     log.error('load artist failed:', e)
   } finally {
     if (request === generation) isLoading.value = false
@@ -202,7 +208,8 @@ function playAll() {
 }
 
 function playTrack(track: TrackInfo) {
-  player.playAll(filteredTracks.value, track.id)
+  // 搜索只用来定位歌曲：点击后仍按完整列表排队，从这首开始播放，不把队列缩成搜索结果
+  player.playAll(tracks.value, track.id)
 }
 
 function openAlbum(album: ArtistAlbum) {
@@ -234,7 +241,7 @@ onUnmounted(() => { generation++ })
 
 <template>
   <div class="detail-view" @scroll.passive="onViewScroll">
-    <header class="detail-header">
+    <header class="detail-header" data-tauri-drag-region>
       <button class="back-btn" @click="router.back()">
         <span class="material-symbols-rounded">arrow_back</span>
       </button>
@@ -287,7 +294,7 @@ onUnmounted(() => { generation++ })
             <span class="artist-stat-chip">{{ songCountLabel }}</span>
             <span class="artist-stat-chip">{{ albumCountLabel }}</span>
           </div>
-          <p v-if="header?.briefDesc" class="artist-brief">{{ header.briefDesc }}</p>
+          <ExpandableText v-if="header?.briefDesc" class="artist-brief" :text="header.briefDesc" :lines="3" />
           <div class="artist-hero-actions">
             <button class="play-all-btn" :disabled="!tracks.length" @click="playAll">
               <span class="material-symbols-rounded filled">play_arrow</span>
@@ -507,7 +514,7 @@ onUnmounted(() => { generation++ })
 
   p {
     margin: 2px 0 0;
-    font-size: 13px;
+    font-size: var(--fs-13);
     color: rgba(255, 255, 255, 0.82);
     overflow: hidden;
     text-overflow: ellipsis;
@@ -531,21 +538,17 @@ onUnmounted(() => { generation++ })
   height: 30px;
   padding: 0 14px;
   border-radius: var(--radius-full);
-  border: 1px solid var(--md-outline-variant);
+  border: 1px solid var(--hairline);
   color: var(--md-on-surface-variant);
-  font-size: 12px;
+  font-size: var(--fs-12);
   font-weight: 600;
 }
 
 .artist-brief {
   margin: 12px 0 0;
-  font-size: 13px;
+  font-size: var(--fs-13);
   line-height: 1.6;
   color: var(--md-on-surface-variant);
-  display: -webkit-box;
-  -webkit-line-clamp: 3;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
 }
 
 .artist-hero-actions {
@@ -562,9 +565,9 @@ onUnmounted(() => { generation++ })
   align-items: center;
   gap: 6px;
   padding: 10px 18px;
-  border: 1px solid var(--md-outline-variant);
+  border: 1px solid var(--hairline);
   border-radius: var(--radius-full);
-  font-size: 13px;
+  font-size: var(--fs-13);
   color: var(--md-primary);
 
   &.active { background: var(--md-secondary-container); color: var(--md-on-secondary-container); }
@@ -617,7 +620,7 @@ onUnmounted(() => { generation++ })
 }
 
 .artist-album-name {
-  font-size: 14px;
+  font-size: var(--fs-14);
   font-weight: 600;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -626,7 +629,7 @@ onUnmounted(() => { generation++ })
 
 .artist-album-meta {
   margin-top: 2px;
-  font-size: 12px;
+  font-size: var(--fs-12);
   color: var(--md-on-surface-variant);
 }
 </style>

@@ -1,15 +1,40 @@
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { test } from 'node:test'
+import * as pinia from 'pinia'
 import ts from 'typescript'
+import * as vue from 'vue'
 
 const source = await readFile(new URL('../src/components/NowPlaying.vue', import.meta.url), 'utf8')
 const script = source.match(/<script setup lang="ts">([\s\S]*?)<\/script>/)[1]
 const parsed = ts.createSourceFile('NowPlaying.ts', script, ts.ScriptTarget.ES2022, true)
+// 歌手跳转与歌词回填已拆到 now-playing/ 下的组合式函数，按声明名在页面脚本和这些文件里查找
+const extractedSources = [parsed, ...await Promise.all([
+  'useNowPlayingContextMenu.ts', 'useTrackNavigation.ts', 'useLyricsEditing.ts', 'useTrackInfoEditing.ts', 'searchResultLyrics.ts',
+].map(async file => ts.createSourceFile(file, await readFile(new URL(`../src/components/now-playing/${file}`, import.meta.url), 'utf8'), ts.ScriptTarget.ES2022, true)))]
+function findFunction(name) {
+  for (const sourceFile of extractedSources) {
+    let found
+    const visit = node => {
+      if (found) return
+      if (ts.isFunctionDeclaration(node) && node.name?.text === name) found = node
+      else ts.forEachChild(node, visit)
+    }
+    visit(sourceFile)
+    // 去掉 export 修饰，与原先页面里的局部函数形态一致
+    if (found) return found.getText(sourceFile).replace(/^export\s+/, '')
+  }
+}
+// 后端命令统一经页面的 nowPlayingIpc 发出：用页面里的真实命令映射接到各用例的假 invoke 上
+const ipcStatement = parsed.statements.find(node => ts.isVariableStatement(node)
+  && node.declarationList.declarations.some(declaration => declaration.name.getText(parsed) === 'nowPlayingIpc'))
+assert.ok(ipcStatement)
+const ipcCode = ts.transpileModule(ipcStatement.getText(parsed), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
+const ipcFor = invoke => new Function('invoke', `${ipcCode}\nreturn nowPlayingIpc`)(invoke)
 const navigationFunctions = ['openArtistPage', 'openCurrentArtist'].map(name => {
-  const declaration = parsed.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === name)
+  const declaration = findFunction(name)
   assert.ok(declaration)
-  return declaration.getText(parsed)
+  return declaration
 }).join('\n')
 const compiled = ts.transpileModule(navigationFunctions, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
@@ -82,6 +107,7 @@ function artistPage(track, options = {}) {
       routes.push(route)
     } },
     invoke,
+    ipc: ipcFor(invoke),
     emit() {},
     toast: { show: message => messages.push(message), error: message => messages.push(message) },
     t: key => key,
@@ -373,18 +399,32 @@ await test('stale Bilibili owner absence does not report unavailable for the edi
 
 const format = loadModule(await readFile(new URL('../src/modules/lyrics/lyricsFormat.ts', import.meta.url), 'utf8'))
 const matchSource = await readFile(new URL('../src/modules/lyrics/lyricMatch.ts', import.meta.url), 'utf8')
+const searchTitle = loadModule(await readFile(new URL('../src/modules/lyrics/lyricSearchTitle.ts', import.meta.url), 'utf8'))
 const syncSource = await readFile(new URL('../src/modules/lyrics/syncTrackPayload.ts', import.meta.url), 'utf8')
-const lyricFunctions = ['onLyricMatchPicked', 'commitLyricsToTrack', 'confirmApplySearchResult', 'parseLyricsFromSearchResult',
-  'lyricSourceForPlatform', 'mapBackendLyrics'].map(name => {
-  const declaration = parsed.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === name)
+const offsetSource = await readFile(new URL('../src/modules/lyrics/lyricOffset.ts', import.meta.url), 'utf8')
+const offsetStoreSource = await readFile(new URL('../src/stores/lyricOffset.ts', import.meta.url), 'utf8')
+const userDataSource = await readFile(new URL('../src/modules/persistence/userData.ts', import.meta.url), 'utf8')
+const lyricSource = loadModule(await readFile(new URL('../src/modules/lyrics/lyricSource.ts', import.meta.url), 'utf8'), { vue })
+const offset = loadModule(offsetSource)
+// mapBackendLyrics 不再有页面内的包装，直接用 lyricsFormat 的同名导出（已随 ...format 注入）
+const lyricFunctions = ['onLyricMatchPicked', 'commitLyricsToTrack', 'confirmApplySearchResult', 'applySelectedSearchResult',
+  'applySearchResultLyrics', 'isStillCurrentTrack', 'writeLyricsToCurrentTrack',
+  'parseLyricsFromSearchResult', 'loadQqSearchResultLyrics', 'lyricSourceForPlatform'].map(name => {
+  const declaration = findFunction(name)
   assert.ok(declaration)
-  return declaration.getText(parsed)
+  return declaration
 }).join('\n')
 const compiledLyrics = ts.transpileModule(lyricFunctions, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
 }).outputText
-function lyricActions(fields) {
+async function lyricActions(fields, {
+  beforeTrackWrite = async () => {}, searchResult = null, qqLyrics = null, preferWordTimed = false,
+  whileFetching = () => {}, fetchedLyrics = { source: null, lines: [] }, allowToastErrors = false,
+} = {}) {
   const stored = []
+  const qqRequests = []
+  const waterfallRequests = []
+  const toastErrors = []
   const player = {
     currentTrack: {
       id: 'bilibili:123', source: 'bilibili', title: '原歌曲', artist: '原UP主', album: 'Bilibili',
@@ -395,40 +435,88 @@ function lyricActions(fields) {
     updateCurrentTrackInfo(patch) { this.currentTrack = { ...this.currentTrack, ...patch } },
   }
   const invoke = async (command, args) => {
+    if (command === 'load_user_data_snapshot') {
+      return { lyricOffsets: {}, migrated: { lyricOffsets: true, playbackState: true, history: true } }
+    }
+    if (command === 'set_lyric_offset') {
+      stored.push({ command, ...args })
+      return
+    }
     if (command === 'parse_lrc_content') return [{ start_ms: 1000, duration_ms: 1000, text: '新歌词', words: [] }]
     if (command === 'update_playlist_track' || command === 'record_lyric_override') {
+      if (command === 'update_playlist_track') await beforeTrackWrite(args.track)
       stored.push({ command, track: args.track })
       return 1
     }
     throw new Error(`unexpected command ${command}`)
   }
   const log = { warn() {}, error() {} }
+  const userData = loadModule(userDataSource, { '@tauri-apps/api/core': { invoke }, '@/utils/logger': { createLogger: () => log } })
+  await userData.preloadUserData({ getItem: () => null, removeItem() {} })
   const sync = loadModule(syncSource, {
     '@tauri-apps/api/core': { invoke }, '@/utils/logger': { createLogger: () => log },
+    '@/modules/persistence/userData': userData,
   })
-  const match = loadModule(matchSource, { '@tauri-apps/api/core': { invoke }, './lyricsFormat': format })
-  const result = {
+  const match = loadModule(matchSource, { '@tauri-apps/api/core': { invoke }, './lyricsFormat': format, './lyricSearchTitle': searchTitle })
+  const settings = {
+    isHydrated: true,
+    cloudMusicOffset: 1000, qqMusicOffset: 500, kugouOffset: 150, lrclibOffset: 0,
+    amllTtmlOffset: 0, biliCcSubtitleOffset: 0,
+  }
+  const offsetStore = loadModule(offsetStoreSource, {
+    pinia, vue,
+    '@/stores/settings': { useSettingsStore: () => settings },
+    '@/modules/lyrics/lyricOffset': offset,
+    '@/modules/lyrics/lyricSource': lyricSource,
+    '@/modules/lyrics/syncTrackPayload': sync,
+    '@/stores/player': { usePlayerStore: () => player },
+    '@/modules/persistence/userData': userData,
+    '@/utils/logger': { createLogger: () => log },
+  }).useLyricOffsetStore(pinia.createPinia())
+  lyricSource.rememberLyricSource(player.currentTrack, null)
+  let displayedLyrics = []
+  // 组合式函数里取自 trackSwitchCounter，id、playlistKey 变化时加一；这里由用例自己模拟换歌
+  const trackSwitches = { value: 0 }
+  const result = searchResult ?? {
     id: 'netease:77', source: 'netease', title: '匹配歌曲', artist: '匹配歌手', cover_url: 'https://p1.music.126.net/match.jpg',
     synced_lyrics: '[00:01.00]新歌词',
     lines: [{ startMs: 1000, durationMs: 1000, text: '新歌词', words: [] }],
   }
   const dependencies = {
-    ...format, ...sync, ...match, player, invoke, log,
+    ...format, ...sync, ...match, ...offset, ...lyricSource, player, invoke, ipc: ipcFor(invoke), log, lyricOffsetStore: offsetStore,
     mapBackendLyricsShared: format.mapBackendLyrics,
-    currentLyrics: { replace() {} },
-    cacheLyricsForTrack() {}, rememberLyricSource() {},
-    toast: { success() {}, error(message) { throw new Error(message) } }, t: key => key,
+    currentLyrics: { replace(lines) { displayedLyrics = lines } },
+    cacheLyricsForTrack() {},
+    toast: { success() {}, error(message) {
+      if (!allowToastErrors) throw new Error(message)
+      toastErrors.push(message)
+    } }, t: key => key,
     lyricMatchTarget: { value: 'track' },
-    infoApplyCandidate: { value: result }, applyInfoFields: { value: fields },
+    infoApplyCandidate: { value: result }, applyInfoFields: { value: fields }, isApplyingInfo: { value: false },
+    settings: { preferWordTimedLyrics: preferWordTimed }, trackSwitches,
+    async fetchQqSongLyrics(args) {
+      qqRequests.push(args)
+      whileFetching(player, trackSwitches)
+      if (qqLyrics instanceof Error) throw qqLyrics
+      return qqLyrics
+    },
+    async fetchLyrics(args) {
+      waterfallRequests.push(args)
+      whileFetching(player, trackSwitches)
+      return fetchedLyrics
+    },
     goBackToMain() {}, goBackTo() {},
   }
   const actions = new Function(...Object.keys(dependencies), `${compiledLyrics}\nreturn { onLyricMatchPicked, confirmApplySearchResult }`)(...Object.values(dependencies))
-  return { ...actions, result, player, stored }
+  return {
+    ...actions, result, player, stored, qqRequests, waterfallRequests, toastErrors, offsetStore,
+    get displayedLyrics() { return displayedLyrics },
+  }
 }
 
 for (const path of ['lyric matcher', 'song information with only lyrics selected']) {
   await test(`${path} preserves the original audio metadata`, async () => {
-    const actions = lyricActions({ title: false, artist: false, cover: false, lyrics: true })
+    const actions = await lyricActions({ title: false, artist: false, cover: false, lyrics: true })
     if (path === 'lyric matcher') await actions.onLyricMatchPicked(actions.result)
     else await actions.confirmApplySearchResult()
     const track = actions.player.currentTrack
@@ -443,8 +531,232 @@ for (const path of ['lyric matcher', 'song information with only lyrics selected
   })
 }
 
+await test('selecting Kugou after adjusting NetEase lyrics resets to the configured Kugou default', async () => {
+  const actions = await lyricActions({})
+  const { player, offsetStore, stored, result } = actions
+  await actions.onLyricMatchPicked(result)
+  offsetStore.setEffectiveOffsetMs(player.currentTrack, -200)
+  assert.equal(offsetStore.effectiveOffsetMs(player.currentTrack), -200)
+
+  const kugou = { ...result, source: 'kugou', lines: [{ ...result.lines[0], text: '酷狗歌词' }] }
+  await actions.onLyricMatchPicked(kugou)
+
+  assert.deepEqual(actions.displayedLyrics, kugou.lines)
+  assert.equal(offsetStore.offsetSourceFor(player.currentTrack), 'kugou')
+  assert.equal(offsetStore.effectiveOffsetMs(player.currentTrack), 150)
+  assert.equal(offsetStore.getUserOffsetMs(player.currentTrack), 0)
+  assert.equal(offsetStore.offsets[player.currentTrack.id], undefined)
+  assert.equal(player.currentTrack.syncPayload.matchedLyricSource, 'KUGOU')
+  assert.equal(player.currentTrack.syncPayload.userLyricOffsetMs, 0)
+  assert.deepEqual(stored.filter(entry => entry.command === 'set_lyric_offset').map(entry => entry.offsetMs), [-1200, 0])
+  for (const command of ['update_playlist_track', 'record_lyric_override']) {
+    const { sync_payload } = stored.findLast(entry => entry.command === command).track
+    assert.equal(sync_payload.matchedLyric, '[00:01.00]酷狗歌词')
+    assert.equal(sync_payload.matchedLyricSource, 'KUGOU')
+    assert.equal(sync_payload.userLyricOffsetMs, 0)
+  }
+})
+
+await test('matching from the same provider keeps its manual offset', async () => {
+  const { player, offsetStore, result, onLyricMatchPicked } = await lyricActions({})
+  await onLyricMatchPicked(result)
+  offsetStore.setEffectiveOffsetMs(player.currentTrack, -200)
+  await onLyricMatchPicked(result)
+  assert.equal(offsetStore.offsetSourceFor(player.currentTrack), 'netease')
+  assert.equal(offsetStore.effectiveOffsetMs(player.currentTrack), -200)
+})
+
+await test('matching the saved provider preserves a synced offset without local calibration metadata', async () => {
+  const { player, offsetStore, result, onLyricMatchPicked } = await lyricActions({})
+  player.patchCurrentTrackSyncPayload({
+    matched_lyric_source: 'KUGOU',
+    user_lyric_offset_ms: -200,
+  })
+  await onLyricMatchPicked({ ...result, source: 'kugou' })
+
+  assert.equal(offsetStore.getUserOffsetMs(player.currentTrack), -200)
+})
+
+await test('reselecting the displayed provider clears an offset still tied to the old provider', async () => {
+  const { player, offsetStore, result, onLyricMatchPicked } = await lyricActions({})
+  await onLyricMatchPicked(result)
+  offsetStore.setEffectiveOffsetMs(player.currentTrack, -200)
+  player.patchCurrentTrackSyncPayload({ ...player.currentTrack.syncPayload, matchedLyricSource: 'KUGOU' })
+  lyricSource.rememberLyricSource(player.currentTrack, 'KUGOU')
+  assert.equal(offsetStore.offsetSourceFor(player.currentTrack), 'netease')
+
+  await onLyricMatchPicked({ ...result, source: 'kugou' })
+  assert.equal(offsetStore.offsetSourceFor(player.currentTrack), 'kugou')
+  assert.equal(offsetStore.effectiveOffsetMs(player.currentTrack), 150)
+})
+
+await test('a pending offset write cannot overwrite the newly selected lyrics', async () => {
+  let markOldWriteStarted
+  let releaseOldWrite
+  const oldWriteStarted = new Promise(resolve => { markOldWriteStarted = resolve })
+  const oldWritePending = new Promise(resolve => { releaseOldWrite = resolve })
+  const { player, offsetStore, stored, result, onLyricMatchPicked } = await lyricActions({}, {
+    async beforeTrackWrite(track) {
+      if (track.sync_payload.matchedLyricSource !== 'CLOUD_MUSIC' || track.sync_payload.userLyricOffsetMs !== -1200) return
+      markOldWriteStarted()
+      await oldWritePending
+    },
+  })
+  await onLyricMatchPicked(result)
+  offsetStore.setEffectiveOffsetMs(player.currentTrack, -200)
+  await oldWriteStarted
+  const apply = onLyricMatchPicked({ ...result, source: 'kugou' })
+  await new Promise(resolve => setImmediate(resolve))
+  const wroteKugouEarly = stored.some(entry => entry.track?.sync_payload.matchedLyricSource === 'KUGOU')
+  releaseOldWrite()
+  await apply
+  assert.equal(wroteKugouEarly, false)
+  assert.deepEqual(stored.filter(entry => entry.command === 'update_playlist_track').slice(1).map(entry => [
+    entry.track.sync_payload.matchedLyricSource,
+    entry.track.sync_payload.userLyricOffsetMs,
+  ]), [['CLOUD_MUSIC', -1200], ['KUGOU', 0]])
+})
+
+await test('a QQ result fetches its lyrics only when applied and keeps the QQ translation', async () => {
+  const actions = await lyricActions({ title: false, artist: false, cover: false, lyrics: true }, {
+    searchResult: { id: 'qq:003WFMXk4O5ywc', source: 'qq', title: '夜に駆ける', artist: 'YOASOBI', duration_ms: 261000 },
+    qqLyrics: {
+      lyric: '[00:01.00]沈むように', translatedLyric: '[00:01.00]像是沉溺', wordTimed: { source: null, lines: [] },
+    },
+  })
+  await actions.confirmApplySearchResult()
+  assert.deepEqual(actions.qqRequests, [{
+    songMid: '003WFMXk4O5ywc', title: '夜に駆ける', artist: 'YOASOBI', durationMs: 261000, preferWordTimed: false,
+  }])
+  const payload = actions.player.currentTrack.syncPayload
+  assert.equal(payload.matchedLyric, '[00:01.00]沈むように')
+  assert.equal(payload.matchedTranslatedLyric, '[00:01.00]像是沉溺')
+  assert.equal(payload.matchedLyricSource, 'QQ_MUSIC')
+})
+
+await test('a QQ result prefers AMLL word timing and drops the QQ translation', async () => {
+  const words = [{ startMs: 1000, durationMs: 400, text: '沈む' }, { startMs: 1400, durationMs: 600, text: 'ように' }]
+  const actions = await lyricActions({ title: false, artist: false, cover: false, lyrics: true }, {
+    searchResult: { id: 'qq:003WFMXk4O5ywc', source: 'qq', title: '夜に駆ける', artist: 'YOASOBI', duration_ms: 261000 },
+    qqLyrics: {
+      lyric: null, translatedLyric: null,
+      wordTimed: { source: 'amll_ttml', lines: [{ startMs: 1000, durationMs: 1000, text: '沈むように', words }] },
+    },
+    preferWordTimed: true,
+  })
+  await actions.confirmApplySearchResult()
+  assert.equal(actions.qqRequests[0].preferWordTimed, true)
+  const payload = actions.player.currentTrack.syncPayload
+  assert.equal(payload.matchedLyric, '[1000,1000](1000,400,0)沈む(1400,600,0)ように')
+  assert.equal(payload.matchedTranslatedLyric, '')
+  assert.equal(payload.matchedLyricSource, 'AMLL_TTML')
+  assert.deepEqual(actions.displayedLyrics.map(line => line.text), ['沈むように'])
+})
+
+const qqSearchResult = { id: 'qq:003WFMXk4O5ywc', source: 'qq', title: '夜に駆ける', artist: 'YOASOBI', duration_ms: 261000 }
+const nextTrack = {
+  id: 'netease:999', source: 'netease', title: '下一首', artist: '别的歌手', album: '', playlistKey: 'queue:1',
+  coverUrl: '', durationMs: 200000, audioUrl: '', syncPayload: { channelId: 'netease', audioId: '999' },
+}
+const switchToNextTrack = player => { player.currentTrack = { ...nextTrack, syncPayload: { ...nextTrack.syncPayload } } }
+
+await test('QQ lyrics that arrive after the track changed are not written to the next track', async () => {
+  const actions = await lyricActions({ title: false, artist: false, cover: false, lyrics: true }, {
+    searchResult: qqSearchResult,
+    qqLyrics: { lyric: '[00:01.00]沈むように', translatedLyric: '[00:01.00]像是沉溺', wordTimed: { source: null, lines: [] } },
+    whileFetching: switchToNextTrack,
+  })
+  await actions.confirmApplySearchResult()
+  assert.equal(actions.player.currentTrack.id, 'netease:999')
+  assert.equal(actions.player.currentTrack.syncPayload.matchedLyric, undefined)
+  assert.equal(actions.player.currentTrack.syncPayload.matchedTranslatedLyric, undefined)
+  assert.deepEqual(actions.stored, [], 'nothing may be persisted for the next track')
+  assert.deepEqual(actions.displayedLyrics, [])
+})
+
+await test('QQ lyrics requested before switching away and back are not written over the replayed track', async () => {
+  const actions = await lyricActions({ title: false, artist: false, cover: false, lyrics: true }, {
+    searchResult: qqSearchResult,
+    qqLyrics: { lyric: '[00:01.00]沈むように', translatedLyric: '[00:01.00]像是沉溺', wordTimed: { source: null, lines: [] } },
+    whileFetching: (player, trackSwitches) => {
+      // A → B → A：回到同一个队列条目，id 和 playlistKey 与发起时一样
+      const replayed = player.currentTrack
+      switchToNextTrack(player)
+      trackSwitches.value++
+      player.currentTrack = replayed
+      trackSwitches.value++
+    },
+  })
+  await actions.confirmApplySearchResult()
+  assert.equal(actions.player.currentTrack.id, 'bilibili:123')
+  assert.equal(actions.player.currentTrack.syncPayload.matchedLyric, '[00:01.00]旧歌词')
+  assert.deepEqual(actions.stored, [], 'nothing from the stale request may be persisted')
+  assert.deepEqual(actions.displayedLyrics, [])
+})
+
+await test('the fallback waterfall also drops lyrics fetched for a track that is no longer playing', async () => {
+  const actions = await lyricActions({ title: false, artist: false, cover: false, lyrics: true }, {
+    searchResult: { id: 'netease:77', source: 'netease', title: '匹配歌曲', artist: '匹配歌手' },
+    fetchedLyrics: { source: 'netease', lines: [{ startMs: 1000, durationMs: 1000, text: '新歌词', words: [] }] },
+    whileFetching: switchToNextTrack,
+  })
+  await actions.confirmApplySearchResult()
+  assert.equal(actions.waterfallRequests.length, 1)
+  assert.equal(actions.player.currentTrack.syncPayload.matchedLyric, undefined)
+  assert.deepEqual(actions.stored, [])
+})
+
+for (const [name, qqLyrics, message] of [
+  ['empty', { lyric: null, translatedLyric: null, wordTimed: { source: null, lines: [] } }, 'player.lyrics_match_empty'],
+  ['failed', new Error('QQ Music HTTP 429'), 'player.lyrics_match_failed'],
+]) {
+  await test(`a QQ result whose lyrics are ${name} reports it instead of using other platforms`, async () => {
+    const actions = await lyricActions({ title: false, artist: false, cover: false, lyrics: true }, {
+      searchResult: qqSearchResult, qqLyrics, allowToastErrors: true,
+    })
+    await actions.confirmApplySearchResult()
+    assert.equal(actions.qqRequests.length, 1)
+    assert.deepEqual(actions.waterfallRequests, [], 'no second QQ request and no lyrics from another platform')
+    assert.deepEqual(actions.toastErrors, [message])
+    assert.equal(actions.player.currentTrack.syncPayload.matchedLyric, '[00:01.00]旧歌词')
+    assert.equal(actions.player.currentTrack.syncPayload.matchedLyricSource, undefined)
+  })
+}
+
+const trackInfoEditingSource = await readFile(new URL('../src/components/now-playing/useTrackInfoEditing.ts', import.meta.url), 'utf8')
+assert.match(
+  trackInfoEditingSource,
+  /const trackSwitches = trackSwitchCounter\(player\)/,
+  'every track switch, including A → B → A after the sheet unmounts, must invalidate pending lyric applies',
+)
+
+const searchFunction = findFunction('doSearch')
+assert.ok(searchFunction)
+const compiledSearch = ts.transpileModule(searchFunction, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+}).outputText
+await test('a failed song information search is not shown as having no results', async () => {
+  let response = () => Promise.reject(new Error('QQ Music returned non-JSON content'))
+  const state = {
+    searchQuery: { value: '夜に駆ける' }, searchResults: { value: [] }, infoApplyCandidate: { value: null },
+    isSearching: { value: false }, infoSearched: { value: false }, infoSearchFailed: { value: false },
+    infoSearchPlatform: { value: 'qq' }, infoSearchRequest: 0,
+    ipc: { search: () => response() }, log: { error() {} },
+  }
+  const doSearch = new Function(...Object.keys(state), `${compiledSearch}\nreturn doSearch`)(...Object.values(state))
+  await doSearch()
+  assert.equal(state.infoSearchFailed.value, true)
+  assert.equal(state.infoSearched.value, true)
+  assert.deepEqual(state.searchResults.value, [])
+
+  response = async () => [{ id: 'qq:1', title: '夜に駆ける' }]
+  await doSearch()
+  assert.equal(state.infoSearchFailed.value, false, 'a later successful search clears the failure')
+  assert.equal(state.searchResults.value.length, 1)
+})
+
 await test('explicit artist and cover selection still persists custom display metadata', async () => {
-  const actions = lyricActions({ title: false, artist: true, cover: true, lyrics: false })
+  const actions = await lyricActions({ title: false, artist: true, cover: true, lyrics: false })
   await actions.confirmApplySearchResult()
   const track = actions.player.currentTrack
   assert.equal(track.id, 'bilibili:123')

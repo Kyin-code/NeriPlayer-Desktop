@@ -1,12 +1,15 @@
-use crate::listen_together::protocol::*;
-use crate::listen_together::session::{LtSessionHttpCredentials, LtSessionUpdate};
-use crate::listen_together::ws_client::LtWsClient;
 use crate::state::AppState;
+use neri_listentogether::protocol::*;
+use neri_listentogether::session::{LtSessionHttpCredentials, LtSessionUpdate};
+use neri_listentogether::ws_client::{LtWsClient, LtWsHandshake};
+use neri_platform::api::transport::{describe_error, FallbackHttp};
 use std::time::Duration;
 use tauri::{AppHandle, State};
 
 const LT_CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
 const LT_LEAVE_TIMEOUT: Duration = Duration::from_secs(3);
+/// WebSocket 握手（含换路重试一次）的总时限
+const LT_WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[tauri::command]
 pub async fn lt_create_room(
@@ -36,7 +39,7 @@ pub async fn lt_create_room(
     // 必须先判状态码：房间服务返回 4xx/5xx 时错误体同样可能是 JSON，
     // 直接解析会得到 ok=false 却没有原因，用户只看到一句 Parse error
     let room_resp: LtRoomResponse =
-        crate::api::transport::parse_json_response(resp, "listen-together create room")
+        neri_platform::api::transport::parse_json_response(resp, "listen-together create room")
             .await
             .map_err(|e| e.to_string())?;
 
@@ -107,7 +110,7 @@ pub async fn lt_join_room(
         .map_err(|e| format!("HTTP error: {e}"))?;
 
     let room_resp: LtRoomResponse =
-        crate::api::transport::parse_json_response(resp, "listen-together join room")
+        neri_platform::api::transport::parse_json_response(resp, "listen-together join room")
             .await
             .map_err(|e| e.to_string())?;
 
@@ -161,7 +164,7 @@ pub async fn lt_get_room_state(
         .await
         .map_err(|e| format!("HTTP error: {e}"))?;
 
-    crate::api::transport::parse_json_response(resp, "listen-together room state")
+    neri_platform::api::transport::parse_json_response(resp, "listen-together room state")
         .await
         .map_err(|e| e.to_string())
 }
@@ -205,7 +208,7 @@ pub async fn lt_leave_room(
 }
 
 async fn cleanup_abandoned_room(
-    http: &crate::api::transport::FallbackHttp,
+    http: &neri_platform::api::transport::FallbackHttp,
     base_url: &str,
     response: &LtRoomResponse,
 ) {
@@ -248,7 +251,7 @@ async fn cleanup_abandoned_room(
 }
 
 async fn post_room_operation<T: serde::Serialize + ?Sized>(
-    http: &crate::api::transport::FallbackHttp,
+    http: &neri_platform::api::transport::FallbackHttp,
     credentials: &LtSessionHttpCredentials,
     operation: &str,
     body: &T,
@@ -276,12 +279,18 @@ async fn post_room_operation<T: serde::Serialize + ?Sized>(
             // 交给前端走与 WebSocket 拒绝相同的恢复路径（对齐 Android HttpControlFallbackOwner）
             let body = resp.bytes().await.map_err(|e| format!("HTTP error: {e}"))?;
             return serde_json::from_slice::<LtControlResponse>(&body).map_err(|_| {
-                format!("HTTP {}: listen-together {operation} rejected", status.as_u16())
+                format!(
+                    "HTTP {}: listen-together {operation} rejected",
+                    status.as_u16()
+                )
             });
         }
-        crate::api::transport::parse_json_response(resp, &format!("listen-together {operation}"))
-            .await
-            .map_err(|e| e.to_string())
+        neri_platform::api::transport::parse_json_response(
+            resp,
+            &format!("listen-together {operation}"),
+        )
+        .await
+        .map_err(|e| e.to_string())
     })
     .await
     .map_err(|_| format!("Listen-together {operation} timed out"))?
@@ -303,10 +312,59 @@ pub async fn lt_connect_ws(
         old.disconnect().await;
     }
 
-    let client = LtWsClient::connect(&ws_url, app_handle).await?;
+    let stream = tokio::time::timeout(
+        LT_WS_CONNECT_TIMEOUT,
+        open_ws_stream(&state.http1_transport("listen-together"), &ws_url),
+    )
+    .await
+    .map_err(|_| "WebSocket connect timed out".to_string())??;
+    let client = LtWsClient::from_upgraded(stream, crate::events::event_sink(&app_handle)).await;
     *ws = Some(client);
 
     Ok(())
+}
+
+/// 用房间接口同一套客户端发出 WebSocket 握手，自定义代理、DoH 和换路兜底都生效
+///
+/// 地址里可能带房间令牌，错误信息不带 URL
+async fn open_ws_stream(http: &FallbackHttp, ws_url: &str) -> Result<reqwest::Upgraded, String> {
+    let invalid = || "Invalid WebSocket URL".to_string();
+    let mut url = reqwest::Url::parse(ws_url).map_err(|_| invalid())?;
+    let scheme = match url.scheme() {
+        "ws" => "http",
+        "wss" => "https",
+        _ => return Err(invalid()),
+    };
+    url.set_scheme(scheme).map_err(|()| invalid())?;
+    let handshake = LtWsHandshake::default();
+    let response = http
+        .send(|client| {
+            handshake
+                .headers()
+                .into_iter()
+                .fold(client.get(url.clone()), |request, (name, value)| {
+                    request.header(name, value)
+                })
+        })
+        .await
+        .map_err(|error| format!("WebSocket connect failed: {}", describe_error(&error)))?;
+    if response.status() != reqwest::StatusCode::SWITCHING_PROTOCOLS {
+        return Err(format!(
+            "WebSocket connect failed: HTTP {}",
+            response.status()
+        ));
+    }
+    let accepted = response
+        .headers()
+        .get(reqwest::header::SEC_WEBSOCKET_ACCEPT)
+        .is_some_and(|value| handshake.accepts(value.as_bytes()));
+    if !accepted {
+        return Err("WebSocket connect failed: unexpected Sec-WebSocket-Accept".to_string());
+    }
+    response
+        .upgrade()
+        .await
+        .map_err(|error| format!("WebSocket connect failed: {}", describe_error(&error)))
 }
 
 #[tauri::command]
@@ -355,9 +413,133 @@ pub async fn lt_send_ping(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::transport::FallbackHttp;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    /// 应答 WebSocket 握手后把收到的 4 字节原样回写；返回地址与收到的请求头
+    async fn ws_upgrade_server(
+        accept: impl Fn(&str) -> String + Send + 'static,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            let mut buffer = [0_u8; 1024];
+            while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = socket.read(&mut buffer).await.unwrap();
+                assert!(read > 0, "handshake ended early");
+                head.extend_from_slice(&buffer[..read]);
+            }
+            let head = String::from_utf8(head).unwrap();
+            let key = head
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.eq_ignore_ascii_case("sec-websocket-key"))
+                .map(|(_, value)| value.trim().to_owned())
+                .unwrap_or_default();
+            let response = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+                accept(&key)
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            let mut echo = [0_u8; 4];
+            if socket.read_exact(&mut echo).await.is_ok() {
+                socket.write_all(&echo).await.unwrap();
+            }
+            head
+        });
+        (address, server)
+    }
+
+    fn valid_accept(key: &str) -> String {
+        neri_listentogether::ws_client::accept_key(key.as_bytes())
+    }
+
+    fn http1(builder: reqwest::ClientBuilder) -> reqwest::Client {
+        builder.http1_only().build().unwrap()
+    }
+
+    async fn echo_through(mut stream: reqwest::Upgraded) {
+        stream.write_all(b"ping").await.unwrap();
+        let mut echo = [0_u8; 4];
+        stream.read_exact(&mut echo).await.unwrap();
+        assert_eq!(&echo, b"ping");
+    }
+
+    #[tokio::test]
+    async fn websocket_handshake_goes_through_the_configured_proxy() {
+        // 代理一侧直接应答握手：请求行是绝对 URI，说明连接确实交给了代理
+        let (proxy, server) = ws_upgrade_server(valid_accept).await;
+        let client = http1(
+            reqwest::Client::builder()
+                .proxy(reqwest::Proxy::all(format!("http://{proxy}")).unwrap()),
+        );
+        let transport = FallbackHttp::new(&client, "listen-together-test");
+
+        let stream = open_ws_stream(
+            &transport,
+            "ws://lt.test.invalid/ws?token=private-room-token",
+        )
+        .await
+        .unwrap();
+        echo_through(stream).await;
+
+        let head = server.await.unwrap();
+        assert!(
+            head.starts_with("GET http://lt.test.invalid/ws?token=private-room-token HTTP/1.1\r\n"),
+            "{head}"
+        );
+        let lower = head.to_ascii_lowercase();
+        assert!(lower.contains("upgrade: websocket"), "{head}");
+        assert!(lower.contains("sec-websocket-version: 13"), "{head}");
+    }
+
+    #[tokio::test]
+    async fn websocket_handshake_falls_back_to_the_opposite_route() {
+        let (server_address, server) = ws_upgrade_server(valid_accept).await;
+        let dead_proxy = tokio::net::TcpSocket::new_v4().unwrap();
+        dead_proxy.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        // 有的系统对不监听的端口静默丢包，连不上时很快放弃
+        let primary = http1(
+            reqwest::Client::builder()
+                .proxy(
+                    reqwest::Proxy::all(format!("http://{}", dead_proxy.local_addr().unwrap()))
+                        .unwrap(),
+                )
+                .connect_timeout(Duration::from_millis(300)),
+        );
+        let fallback = http1(reqwest::Client::builder().no_proxy());
+        let transport = FallbackHttp::with_fallback(&primary, &fallback, "listen-together-test");
+
+        let stream = open_ws_stream(&transport, &format!("ws://{server_address}/ws"))
+            .await
+            .unwrap();
+        echo_through(stream).await;
+        assert!(server.await.unwrap().starts_with("GET /ws HTTP/1.1\r\n"));
+    }
+
+    #[tokio::test]
+    async fn websocket_handshake_rejects_answers_that_are_not_for_this_key() {
+        let (address, _server) = ws_upgrade_server(|_| valid_accept("someone else")).await;
+        let transport = FallbackHttp::new(
+            &http1(reqwest::Client::builder().no_proxy()),
+            "listen-together-test",
+        );
+
+        let error = open_ws_stream(&transport, &format!("ws://{address}/ws?token=secret"))
+            .await
+            .unwrap_err();
+        assert!(error.contains("Sec-WebSocket-Accept"), "{error}");
+        assert!(!error.contains("secret"), "{error}");
+
+        for url in ["https://lt.example/ws", "not a url"] {
+            assert_eq!(
+                open_ws_stream(&transport, url).await.unwrap_err(),
+                "Invalid WebSocket URL"
+            );
+        }
+    }
 
     fn http() -> FallbackHttp {
         let client = reqwest::Client::builder().no_proxy().build().unwrap();

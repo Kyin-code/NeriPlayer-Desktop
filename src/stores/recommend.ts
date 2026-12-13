@@ -1,12 +1,50 @@
 import { defineStore } from 'pinia'
-import { ref } from 'vue'
+import { ref, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { useToastStore } from './toast'
+import { useSettingsStore } from './settings'
+import { asArray, dig } from '@/utils/json'
 import { createLogger } from '@/utils/logger'
 import { resolveNeteaseCover } from '@/utils/neteaseCover'
-import { parseYouTubeLibraryPlaylists as parseYouTubeLibraryPlaylistsShared, parseYouTubeHomeFeed } from '@/modules/youtube/youtubePlaylistParse'
+import {
+  parseYouTubeLibraryPlaylists as parseYouTubeLibraryPlaylistsShared, parseYouTubePlaylistTrackCount,
+} from '@/modules/youtube/youtubePlaylistParse'
+import type { HomeFeedItem, HomeFeedShelf } from '@/modules/youtube/youtubeHomeLayout'
+import {
+  appendYoutubeHomeShelves, toYoutubeHomePage, youtubeHomeRequestIdentity,
+  type YoutubeHomeCursor, type YoutubeRequestLocale,
+} from '@/modules/youtube/youtubeHomePaging'
+import { biliPlaylistKindOf, parseBiliLibraryPlaylists } from '@/modules/library/biliLibraryPlaylists'
+import type { BiliPlaylistKind } from '@/modules/library/biliPlaylistReference'
+import { youtubeCatalogKey } from '@/modules/youtube/youtubeContent'
 
 const log = createLogger('recommend')
+
+/** 资料库只给排在前面的几个歌单补查曲目数，打开资料库不至于连发几十个请求（对齐 Android YOUTUBE_MUSIC_LIBRARY_TRACK_COUNT_RESOLVE_LIMIT） */
+export const YOUTUBE_TRACK_COUNT_RESOLVE_LIMIT = 8
+
+/** 首页信息流最多连续请求的页数：整页续页和货架续页一起算，防止 token 一直变化时停不下来 */
+export const YOUTUBE_HOME_PAGE_LIMIT = 80
+
+export type { HomeFeedItem, HomeFeedShelf }
+
+interface YoutubeHomeFeedReply {
+  data: unknown
+  locale: YoutubeRequestLocale
+}
+
+function homeFeedRequestArgs(cursor: YoutubeHomeCursor | null): Record<string, unknown> {
+  return cursor ? { continuation: cursor.token, locale: cursor.locale } : {}
+}
+
+/** 下一页的 token 在这次加载里已经请求过就停下，防止续页绕回原处无限翻 */
+export function claimHomeFeedCursor(next: YoutubeHomeCursor | null, requested: Set<string>): YoutubeHomeCursor | null {
+  if (!next?.token) return null
+  const identity = youtubeHomeRequestIdentity(next)
+  if (requested.has(identity)) return null
+  requested.add(identity)
+  return next
+}
 
 export interface PlaylistInfo {
   id: string | number
@@ -19,21 +57,11 @@ export interface PlaylistInfo {
   dirId?: number
   /** QQ 音乐 CgiGetDiss 的 disstid；内置歌单为 0 */
   detailId?: number
-}
-
-export interface HomeFeedShelf {
-  title: string
-  items: HomeFeedItem[]
-}
-
-export interface HomeFeedItem {
-  title: string
-  subtitle: string
-  coverUrl: string
-  browseId?: string
-  videoId?: string
-  pageType?: string
-  durationMs?: number
+  /** 仅 B 站：收藏夹 / 合集种类、所属 UP 主 mid 与名字 */
+  kind?: BiliPlaylistKind
+  mid?: string
+  fid?: string
+  uploader?: string
 }
 
 export interface HomeRecommendationSong {
@@ -50,6 +78,15 @@ export interface HomeSongSection {
   items: HomeRecommendationSong[]
   loading: boolean
   error: string | null
+}
+
+/** 网易云收藏专辑摘要（由 get_user_stared_albums 的原始响应映射） */
+export interface NeteaseUserAlbum {
+  id: string | number
+  name: string
+  coverUrl: string
+  artist: string
+  trackCount: number
 }
 
 /** 云端列表（用户歌单、收藏专辑）的拉取状态；有缓存时 loading 表示在后台刷新 */
@@ -71,6 +108,25 @@ const HOME_SEARCH_KEYWORDS: Record<HomeSongSectionKey, string> = {
   radar: '私人雷达',
 }
 
+/** 平台原始 id：数字原样保留，其它值转成字符串 */
+function platformId(value: unknown): string | number {
+  return typeof value === 'number' ? value : String(value ?? '')
+}
+
+/** 平台原始 JSON 的文本字段，缺省为空串 */
+function rawText(value: unknown): string {
+  return String(value ?? '')
+}
+
+function neteasePlaylistInfo(raw: unknown, coverFields: readonly [string, string]): PlaylistInfo {
+  return {
+    id: platformId(dig(raw, 'id')),
+    name: rawText(dig(raw, 'name')),
+    coverUrl: resolveNeteaseCover(dig(raw, coverFields[0]), dig(raw, coverFields[1])),
+    trackCount: Number(dig(raw, 'trackCount')) || 0,
+  }
+}
+
 const emptyHomeSongSection = (): HomeSongSection => ({
   items: [],
   loading: false,
@@ -80,21 +136,31 @@ const emptyHomeSongSection = (): HomeSongSection => ({
 export const useRecommendStore = defineStore('recommend', () => {
   // 网易云推荐歌单
   const recommendedPlaylists = ref<PlaylistInfo[]>([])
-  const recommendedSongs = ref<any[]>([])
+  const recommendedSongs = ref<unknown[]>([])
   const homeHotSongs = ref<HomeSongSection>(emptyHomeSongSection())
   const homeRadarSongs = ref<HomeSongSection>(emptyHomeSongSection())
 
-  // YouTube 首页 shelf
+  // YouTube 首页 shelf：首屏出来后在后台继续翻页，逐页并入
   const homeFeedShelves = ref<HomeFeedShelf[]>([])
   let homeFeedRequestGeneration = 0
   const homeFeedLoading = ref(false)
+  const homeFeedLoadingMore = ref(false)
+  /** 首屏失败的原因；续页失败记在 homeFeedLoadMoreError，已显示的货架保留 */
+  const homeFeedError = ref<string | null>(null)
+  const homeFeedLoadMoreError = ref<string | null>(null)
+  let failedHomeFeedCursor: YoutubeHomeCursor | null = null
+  let homeFeedRequest: Promise<void> | null = null
+  // 已有货架是登录后还是游客身份取的，身份变了要重取
+  let homeFeedSignedIn: boolean | null = null
+  /** 内容语言、地区或过滤开关每换一次加一，页面据此重取自己的 YouTube 搜索结果 */
+  const youtubeCatalogRevision = ref(0)
 
   // 用户歌单
   const userPlaylists = ref<Record<string, PlaylistInfo[]>>({})
   const userPlaylistsStatus = ref<Record<string, CloudListStatus>>({})
 
   // 用户收藏专辑（网易云）
-  const userAlbums = ref<any[]>([])
+  const userAlbums = ref<NeteaseUserAlbum[]>([])
   const userAlbumsStatus = ref<CloudListStatus>({ loading: false, error: null })
 
   // 同一平台同时只发一个请求；登录态变化时代际递增，换账号前发出的请求回来也不写入
@@ -163,14 +229,37 @@ export const useRecommendStore = defineStore('recommend', () => {
     } else if (platform === 'youtube') {
       homeFeedRequestGeneration++
       homeFeedShelves.value = []
-      if (homeFeedLoading.value) {
+      homeFeedSignedIn = null
+      homeFeedRequest = null
+      failedHomeFeedCursor = null
+      homeFeedError.value = null
+      homeFeedLoadMoreError.value = null
+      if (homeFeedLoading.value || homeFeedLoadingMore.value) {
         homeFeedLoading.value = false
+        homeFeedLoadingMore.value = false
         isLoading.value = false
       }
     }
     // 内存清了也要落盘，否则重启后 loadCache 又把旧数据恢复回来
     saveCache()
   }
+
+  /// 内容语言、地区或过滤开关换了就是另一份目录：作废首页信息流和资料库，已经用到的按新目录重拉
+  /// （对齐 Android catalogKeyFlow）。由下方对已保存设置的监听触发，后端此时已采用新偏好
+  function reloadYouTubeCatalog() {
+    const feedSignedIn = homeFeedSignedIn
+    const libraryLoaded = 'youtube' in userPlaylists.value || cloudRequests.has('youtube')
+    invalidatePlatform('youtube')
+    youtubeCatalogRevision.value++
+    if (feedSignedIn !== null) void fetchHomeFeed(feedSignedIn)
+    if (libraryLoaded) void fetchUserPlaylists('youtube', { quiet: true })
+  }
+
+  // 以后端实际保存成功的偏好为准；放在 store 里与应用同寿命，离开设置页后保存才成功也会重拉
+  const settings = useSettingsStore()
+  watch(() => settings.savedSnapshot && youtubeCatalogKey(settings.savedSnapshot, true), (key, previous) => {
+    if (key && previous && key !== previous) reloadYouTubeCatalog()
+  })
 
   function forgetCloudList(key: string) {
     cloudGenerations.set(key, cloudGeneration(key) + 1)
@@ -240,18 +329,14 @@ export const useRecommendStore = defineStore('recommend', () => {
     isLoading.value = true
     error.value = null
     try {
-      const data = await invoke<any>('get_recommended_playlists', { limit })
-      const result = data?.result || []
-      recommendedPlaylists.value = result.map((p: any) => ({
-        id: p.id,
-        name: p.name,
-        coverUrl: resolveNeteaseCover(p.picUrl, p.coverImgUrl),
-        trackCount: p.trackCount || 0,
-        description: p.copywriter || '',
+      const data = await invoke<unknown>('get_recommended_playlists', { limit })
+      recommendedPlaylists.value = asArray(dig(data, 'result')).map(p => ({
+        ...neteasePlaylistInfo(p, ['picUrl', 'coverImgUrl']),
+        description: rawText(dig(p, 'copywriter') || ''),
       }))
       saveCache()
-    } catch (e: any) {
-      error.value = e?.toString() || 'Failed to fetch recommendations'
+    } catch (e) {
+      error.value = String(e ?? '') || 'Failed to fetch recommendations'
       log.error('fetchRecommendedPlaylists:', e)
     } finally {
       isLoading.value = false
@@ -262,8 +347,8 @@ export const useRecommendStore = defineStore('recommend', () => {
   async function fetchRecommendedSongs() {
     isLoading.value = true
     try {
-      const data = await invoke<any>('get_recommended_songs')
-      recommendedSongs.value = data?.data?.dailySongs || []
+      const data = await invoke<unknown>('get_recommended_songs')
+      recommendedSongs.value = asArray(dig(data, 'data', 'dailySongs'))
     } catch (e) {
       log.error('fetchRecommendedSongs:', e)
     } finally {
@@ -289,11 +374,11 @@ export const useRecommendStore = defineStore('recommend', () => {
         error: null,
       }
       saveCache()
-    } catch (e: any) {
+    } catch (e) {
       target.value = {
         items: target.value.items,
         loading: false,
-        error: e?.toString() || 'Failed to fetch home recommendations',
+        error: String(e ?? '') || 'Failed to fetch home recommendations',
       }
       log.error(`fetchHomeSearchSection(${section}):`, e)
     } finally {
@@ -321,7 +406,8 @@ export const useRecommendStore = defineStore('recommend', () => {
       (status) => { userPlaylistsStatus.value = { ...userPlaylistsStatus.value, [platform]: status } },
       () => (userPlaylists.value[platform]?.length ?? 0) > 0,
       async () => {
-        const playlists = await requestUserPlaylists(platform)
+        const generation = cloudGeneration(platform)
+        const playlists = await requestUserPlaylists(platform, () => generation === cloudGeneration(platform))
         return () => { userPlaylists.value = { ...userPlaylists.value, [platform]: playlists } }
       },
       options,
@@ -334,38 +420,48 @@ export const useRecommendStore = defineStore('recommend', () => {
     return fetchUserPlaylists(platform, options)
   }
 
-  async function requestUserPlaylists(platform: string): Promise<PlaylistInfo[]> {
+  /** 副标题没写曲目数的歌单只拉一页详情补数量；逐个请求，失败的保持未知，换号后不再继续 */
+  async function resolveMissingYouTubeTrackCounts(playlists: PlaylistInfo[], isCurrent: () => boolean) {
+    for (const playlist of playlists.slice(0, YOUTUBE_TRACK_COUNT_RESOLVE_LIMIT)) {
+      if (playlist.trackCount > 0) continue
+      if (!isCurrent()) return
+      try {
+        const detail = await invoke<unknown>('get_youtube_playlist_detail', { browseId: String(playlist.id), maxPages: 1 })
+        const count = parseYouTubePlaylistTrackCount(detail)
+        if (count > 0) playlist.trackCount = count
+      } catch (e) {
+        log.warn('resolve YouTube track count failed for', playlist.id, e)
+      }
+    }
+  }
+
+  async function requestUserPlaylists(platform: string, isCurrent: () => boolean): Promise<PlaylistInfo[]> {
     isLoading.value = true
     try {
-      const data = await invoke<any>('get_user_playlists', { platform })
+      const data = await invoke<unknown>('get_user_playlists', { platform })
 
       let playlists: PlaylistInfo[] = []
       if (platform === 'netease') {
-        const list = data?.playlist || []
-        playlists = list.map((p: any) => ({
-          id: p.id,
-          name: p.name,
-          coverUrl: resolveNeteaseCover(p.coverImgUrl, p.picUrl),
-          trackCount: p.trackCount || 0,
-          creator: p.creator?.nickname || '',
+        playlists = asArray(dig(data, 'playlist')).map(p => ({
+          ...neteasePlaylistInfo(p, ['coverImgUrl', 'picUrl']),
+          creator: rawText(dig(p, 'creator', 'nickname') || ''),
         }))
       } else if (platform === 'bilibili') {
-        const list = data?.data?.list || []
-        playlists = list.map((f: any) => ({
-          id: f.id,
-          name: f.title,
-          coverUrl: f.cover || '',
-          trackCount: f.media_count || 0,
-        }))
+        playlists = parseBiliLibraryPlaylists(data)
+        // 后端拉订阅列表失败时不带 collected：沿用缓存里的订阅收藏夹与合集，免得一次超时把它们全清掉
+        if (dig(data, 'data', 'collected') === undefined) {
+          const cached = (userPlaylists.value.bilibili || []).filter(p => biliPlaylistKindOf(p) !== 'CREATED_FAVORITE')
+          playlists = [...playlists, ...cached]
+        }
 
-        // For folders missing cover, fetch from folder info API
-        const needCover = playlists.filter(p => !p.coverUrl && p.trackCount > 0)
+        // 合集不是收藏夹，查收藏夹详情补不了封面
+        const needCover = playlists.filter(p => !p.coverUrl && p.trackCount > 0 && p.kind !== 'COLLECTION' && p.kind !== 'SERIES')
         if (needCover.length > 0) {
           await Promise.allSettled(
             needCover.map(async (p) => {
               try {
-                const info = await invoke<any>('get_bili_fav_folder_info', { mediaId: p.id })
-                const cover = info?.data?.cover || ''
+                const info = await invoke<unknown>('get_bili_fav_folder_info', { mediaId: p.id })
+                const cover = rawText(dig(info, 'data', 'cover') || '')
                 if (cover) {
                   p.coverUrl = cover
                 }
@@ -378,16 +474,16 @@ export const useRecommendStore = defineStore('recommend', () => {
       } else if (platform === 'youtube') {
         // YouTube browse 响应需要解析 sectionListRenderer
         playlists = parseYouTubeLibraryPlaylistsShared(data)
+        await resolveMissingYouTubeTrackCounts(playlists, isCurrent)
       } else if (platform === 'qq') {
-        const list = data?.playlists || []
-        playlists = list.map((p: any) => ({
-          id: String(p.id),
-          name: p.name || '',
-          coverUrl: p.coverUrl || '',
-          trackCount: p.trackCount || 0,
-          creator: p.creator || '',
-          dirId: Number(p.dirId) || 0,
-          detailId: Number(p.detailId) || 0,
+        playlists = asArray(dig(data, 'playlists')).map(p => ({
+          id: platformId(dig(p, 'id')),
+          name: rawText(dig(p, 'name')),
+          coverUrl: rawText(dig(p, 'coverUrl')),
+          trackCount: Number(dig(p, 'trackCount')) || 0,
+          creator: rawText(dig(p, 'creator')),
+          dirId: Number(dig(p, 'dirId')) || 0,
+          detailId: Number(dig(p, 'detailId')) || 0,
         }))
       }
       return playlists
@@ -396,39 +492,97 @@ export const useRecommendStore = defineStore('recommend', () => {
     }
   }
 
-  /** 获取 YouTube 首页信息流 */
-  async function fetchHomeFeed() {
+  function applyHomeFeedPage(shelves: HomeFeedShelf[], continuation: boolean) {
+    if (continuation) {
+      homeFeedShelves.value = appendYoutubeHomeShelves(homeFeedShelves.value, shelves)
+      return
+    }
+    homeFeedShelves.value = shelves
+    saveCache()
+  }
+
+  function recordHomeFeedFailure(cursor: YoutubeHomeCursor | null, error: unknown) {
+    log.error('fetchHomeFeed:', error)
+    failedHomeFeedCursor = cursor
+    if (cursor) homeFeedLoadMoreError.value = String(error)
+    else homeFeedError.value = String(error)
+  }
+
+  /// 从游标开始连续翻页，每页到手就并入显示（对齐 Android loadYouTubeHomePages）；
+  /// 换号或重新拉取后旧的翻页立即停下，失败时记下游标供重试
+  async function loadHomeFeedPages(initial: YoutubeHomeCursor | null) {
     const requestGeneration = ++homeFeedRequestGeneration
-    homeFeedLoading.value = true
+    const isCurrent = () => requestGeneration === homeFeedRequestGeneration
+    failedHomeFeedCursor = null
+    homeFeedError.value = null
+    homeFeedLoadMoreError.value = null
+    homeFeedLoading.value = initial === null
+    homeFeedLoadingMore.value = initial !== null
     isLoading.value = true
+    let cursor = initial
+    const requested = new Set(cursor ? [youtubeHomeRequestIdentity(cursor)] : [])
     try {
-      const data = await invoke<any>('get_home_feed')
-      if (requestGeneration !== homeFeedRequestGeneration) return
-      homeFeedShelves.value = parseYouTubeHomeFeed(data)
-      saveCache()
-    } catch (e) {
-      if (requestGeneration === homeFeedRequestGeneration) log.error('fetchHomeFeed:', e)
-    } finally {
-      if (requestGeneration === homeFeedRequestGeneration) {
+      for (let pages = 0; pages < YOUTUBE_HOME_PAGE_LIMIT; pages++) {
+        const reply = await invoke<YoutubeHomeFeedReply>('get_home_feed', homeFeedRequestArgs(cursor))
+        if (!isCurrent()) return
+        const page = toYoutubeHomePage(reply.data, reply.locale, cursor)
+        applyHomeFeedPage(page.shelves, cursor !== null)
+        cursor = claimHomeFeedCursor(page.next, requested)
         homeFeedLoading.value = false
+        homeFeedLoadingMore.value = cursor !== null
+        if (!cursor) break
+      }
+    } catch (e) {
+      if (!isCurrent()) return
+      recordHomeFeedFailure(cursor, e)
+    } finally {
+      if (isCurrent()) {
+        homeFeedLoading.value = false
+        homeFeedLoadingMore.value = false
         isLoading.value = false
       }
     }
   }
 
+  function startHomeFeed(initial: YoutubeHomeCursor | null): Promise<void> {
+    const request: Promise<void> = loadHomeFeedPages(initial).finally(() => {
+      if (homeFeedRequest === request) homeFeedRequest = null
+    })
+    homeFeedRequest = request
+    return request
+  }
+
+  /** 获取 YouTube 首页信息流；signedIn 是发起时的登录状态，未登录取游客首页 */
+  function fetchHomeFeed(signedIn: boolean | null = homeFeedSignedIn): Promise<void> {
+    homeFeedSignedIn = signedIn
+    return startHomeFeed(null)
+  }
+
+  /** 已有同一身份的货架或正在拉取时沿用，登录状态变了才重取 */
+  function ensureHomeFeed(signedIn: boolean): Promise<void> {
+    if (homeFeedSignedIn === signedIn) {
+      if (homeFeedRequest) return homeFeedRequest
+      if (homeFeedShelves.value.length > 0) return Promise.resolve()
+    }
+    return fetchHomeFeed(signedIn)
+  }
+
+  /** 续页失败后从失败的那一页接着翻 */
+  function retryHomeFeedContinuation(): Promise<void> {
+    const cursor = failedHomeFeedCursor
+    if (!cursor || homeFeedRequest) return homeFeedRequest ?? Promise.resolve()
+    return startHomeFeed(cursor)
+  }
+
   /** 获取精品歌单 */
-  async function fetchHighQualityPlaylists(cat?: string, limit = 30) {
+  async function fetchHighQualityPlaylists(cat?: string, limit = 30): Promise<PlaylistInfo[]> {
     isLoading.value = true
     try {
-      const data = await invoke<any>('get_high_quality_playlists', { cat, limit })
-      const list = data?.playlists || []
-      return list.map((p: any) => ({
-        id: p.id,
-        name: p.name,
-        coverUrl: resolveNeteaseCover(p.coverImgUrl, p.picUrl),
-        trackCount: p.trackCount || 0,
-        description: p.description || '',
-        creator: p.creator?.nickname || '',
+      const data = await invoke<unknown>('get_high_quality_playlists', { cat, limit })
+      return asArray(dig(data, 'playlists')).map(p => ({
+        ...neteasePlaylistInfo(p, ['coverImgUrl', 'picUrl']),
+        description: rawText(dig(p, 'description') || ''),
+        creator: rawText(dig(p, 'creator', 'nickname') || ''),
       }))
     } catch (e) {
       log.error('fetchHighQualityPlaylists:', e)
@@ -441,9 +595,8 @@ export const useRecommendStore = defineStore('recommend', () => {
   /** 获取精品歌单分类标签 */
   async function fetchHighQualityTags(): Promise<string[]> {
     try {
-      const data = await invoke<any>('get_high_quality_tags')
-      const tags = data?.tags || []
-      return tags.map((t: any) => t.name || t)
+      const data = await invoke<unknown>('get_high_quality_tags')
+      return asArray(dig(data, 'tags')).map(tag => rawText(dig(tag, 'name') || tag))
     } catch (e) {
       log.error('fetchHighQualityTags:', e)
       return []
@@ -453,8 +606,8 @@ export const useRecommendStore = defineStore('recommend', () => {
   /** 获取用户喜欢的歌曲 ID 列表 */
   async function fetchLikedSongIds() {
     try {
-      const data = await invoke<any>('get_liked_song_ids')
-      const ids: number[] = data?.ids || []
+      const data = await invoke<unknown>('get_liked_song_ids')
+      const ids = asArray(dig(data, 'ids')).filter((id): id is number => typeof id === 'number')
       likedSongIds.value = new Set(ids)
     } catch (e) {
       log.error('fetchLikedSongIds:', e)
@@ -464,8 +617,8 @@ export const useRecommendStore = defineStore('recommend', () => {
   /** 喜欢/取消喜欢歌曲 */
   async function toggleLikeSong(songId: number, like: boolean): Promise<boolean> {
     try {
-      const data = await invoke<any>('like_song', { songId, like })
-      if (data?.code === 200) {
+      const data = await invoke<unknown>('like_song', { songId, like })
+      if (dig(data, 'code') === 200) {
         if (like) {
           likedSongIds.value.add(songId)
         } else {
@@ -483,7 +636,7 @@ export const useRecommendStore = defineStore('recommend', () => {
   /** 获取专辑详情 */
   async function fetchAlbumDetail(albumId: number) {
     try {
-      return await invoke<any>('get_album_detail', { albumId })
+      return await invoke<unknown>('get_album_detail', { albumId })
     } catch (e) {
       log.error('fetchAlbumDetail:', e)
       return null
@@ -497,14 +650,13 @@ export const useRecommendStore = defineStore('recommend', () => {
       (status) => { userAlbumsStatus.value = status },
       () => userAlbums.value.length > 0,
       async () => {
-        const data = await invoke<any>('get_user_stared_albums', {})
-        const list = data?.data || []
-        const albums = list.map((a: any) => ({
-          id: a.id,
-          name: a.name,
-          coverUrl: resolveNeteaseCover(a.picUrl, a.blurPicUrl),
-          artist: a.artists?.map((ar: any) => ar.name).join(', ') || '',
-          trackCount: a.size || 0,
+        const data = await invoke<unknown>('get_user_stared_albums', {})
+        const albums = asArray(dig(data, 'data')).map((a): NeteaseUserAlbum => ({
+          id: platformId(dig(a, 'id')),
+          name: rawText(dig(a, 'name')),
+          coverUrl: resolveNeteaseCover(dig(a, 'picUrl'), dig(a, 'blurPicUrl')),
+          artist: asArray(dig(a, 'artists')).map(ar => dig(ar, 'name')).join(', ') || '',
+          trackCount: Number(dig(a, 'size')) || 0,
         }))
         return () => { userAlbums.value = albums }
       },
@@ -521,7 +673,7 @@ export const useRecommendStore = defineStore('recommend', () => {
   /** 获取 B站收藏夹内容 */
   async function fetchBiliFavoriteItems(mediaId: number, page = 1) {
     try {
-      return await invoke<any>('get_bili_favorite_items', { mediaId, page })
+      return await invoke<unknown>('get_bili_favorite_items', { mediaId, page })
     } catch (e) {
       log.error('fetchBiliFavoriteItems:', e)
       return null
@@ -539,13 +691,14 @@ export const useRecommendStore = defineStore('recommend', () => {
 
   return {
     recommendedPlaylists, recommendedSongs, homeHotSongs, homeRadarSongs,
-    homeFeedShelves, homeFeedLoading, userPlaylists, userPlaylistsStatus,
+    homeFeedShelves, homeFeedLoading, homeFeedLoadingMore, homeFeedError, homeFeedLoadMoreError,
+    userPlaylists, userPlaylistsStatus,
     userAlbums, userAlbumsStatus, likedSongIds, isLoading, error, isCacheFresh,
     fetchRecommendedPlaylists, fetchRecommendedSongs, fetchUserPlaylists, ensureUserPlaylists,
     fetchHomeSearchRecommendations, clearHomeSearchRecommendations,
-    fetchHomeFeed, fetchHighQualityPlaylists, fetchHighQualityTags,
+    fetchHomeFeed, ensureHomeFeed, retryHomeFeedContinuation, fetchHighQualityPlaylists, fetchHighQualityTags,
     fetchLikedSongIds, toggleLikeSong, fetchAlbumDetail, fetchUserAlbums, ensureUserAlbums,
-    invalidatePlatform,
+    invalidatePlatform, youtubeCatalogRevision, reloadYouTubeCatalog,
     fetchBiliFavoriteItems, validateAuth,
   }
 })

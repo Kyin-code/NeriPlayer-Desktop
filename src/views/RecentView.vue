@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { displayAlbum } from '@/modules/library/albumDisplay'
 import { filterAndRank, trackSearchTokens } from '@/modules/search/textMatcher'
 import { ref, computed, watch } from 'vue'
 import { useRouter } from 'vue-router'
@@ -7,6 +8,7 @@ import { historyEntryKey, useHistoryStore } from '@/stores/history'
 import { useDownloadStore } from '@/stores/download'
 import { useI18n } from 'vue-i18n'
 import AddToPlaylistDialog from '@/components/AddToPlaylistDialog.vue'
+import TrackListHeader from '@/components/library/TrackListHeader.vue'
 import BilibiliCoverImage from '@/components/BilibiliCoverImage.vue'
 import ContextMenu from '@/components/ui/ContextMenu.vue'
 import TrackSelectionToolbar from '@/components/TrackSelectionToolbar.vue'
@@ -38,7 +40,8 @@ const showAddToPlaylist = ref(false)
 const addToPlaylistTarget = ref<TrackInfo | null>(null)
 const addToPlaylistTargets = ref<TrackInfo[]>([])
 
-const filteredEntries = computed(() => filterAndRank(searchQuery.value, history.entries, entry => trackSearchTokens(entry.track)))
+const filteredEntries = computed(() => filterAndRank(searchQuery.value, history.entries, entry =>
+  trackSearchTokens({ ...entry.track, album: displayAlbum(entry.track.album) })))
 
 const allHistoryTracks = computed(() => history.entries.map(entry => entry.track))
 const visibleHistoryTracks = computed(() => filteredEntries.value.map(entry => entry.track))
@@ -59,6 +62,7 @@ const {
 const RENDER_CHUNK = 100
 const renderCount = ref(RENDER_CHUNK)
 const renderedEntries = computed(() => filteredEntries.value.slice(0, renderCount.value))
+watch(renderedEntries, list => { void history.restoreBiliMetadata(list) }, { immediate: true })
 let renderedQuery = searchQuery.value
 watch(filteredEntries, (list) => {
   const queryChanged = searchQuery.value !== renderedQuery
@@ -109,24 +113,37 @@ function formatRelativeTime(timestamp: number): string {
 }
 
 function playAll() {
-  const tracks = filteredEntries.value.map(e => e.track)
+  // 搜索只用来定位歌曲：点击后仍按完整列表排队，从这首开始播放，不把队列缩成搜索结果
+  const tracks = history.entries.map(e => e.track)
   if (tracks.length === 0) return
   player.playAll(tracks)
 }
 
 function shufflePlay() {
-  const tracks = filteredEntries.value.map(e => e.track)
+  // 搜索只用来定位歌曲：点击后仍按完整列表排队，从这首开始播放，不把队列缩成搜索结果
+  const tracks = history.entries.map(e => e.track)
   if (tracks.length === 0) return
   player.shufflePlay(tracks)
 }
 
 function playEntry(index: number) {
+  const target = filteredEntries.value[index]?.track
+  if (!target) return
   if (selectionMode.value) {
-    toggleSelected(historyEntryKey(filteredEntries.value[index].track))
+    toggleSelected(historyEntryKey(target))
     return
   }
-  const tracks = filteredEntries.value.map(e => e.track)
-  player.playAll(tracks, tracks[index]?.id)
+  // 搜索只用来定位歌曲：点击后仍按完整列表排队，从这首开始播放，不把队列缩成搜索结果
+  const tracks = history.entries.map(e => e.track)
+  if (!target.playlistKey && tracks.some(track => track !== target && track.id === target.id)) {
+    // 旧同步条目可能共用视频 ID，播放时沿用历史条目的分 P 身份区分队列行
+    const keyedTracks = tracks.map(track => track.id === target.id && !track.playlistKey
+      ? { ...track, playlistKey: historyEntryKey(track) }
+      : track)
+    player.playAll(keyedTracks, target.id, historyEntryKey(target))
+    return
+  }
+  player.playAll(tracks, target.id, target.playlistKey)
 }
 
 function clearHistory() {
@@ -239,7 +256,7 @@ function handleTrackMenuClick(item: ContextMenuActionItem) {
 
 <template>
   <div ref="viewRef" class="detail-view" @scroll.passive="onViewScroll">
-    <header class="detail-header">
+    <header class="detail-header" data-tauri-drag-region>
       <button class="back-btn" @click="router.back()">
         <span class="material-symbols-rounded">arrow_back</span>
       </button>
@@ -287,6 +304,7 @@ function handleTrackMenuClick(item: ContextMenuActionItem) {
         @exit="leaveSelectionMode"
       />
       <div v-if="filteredEntries.length === 0" class="search-empty">{{ t('player.no_results') }}</div>
+      <TrackListHeader album more :extra="t('library.column_played')" />
       <div class="track-list">
         <div
           v-for="(entry, index) in renderedEntries"
@@ -311,9 +329,10 @@ function handleTrackMenuClick(item: ContextMenuActionItem) {
             <span v-else class="material-symbols-rounded filled">music_note</span>
           </div>
           <div class="track-info">
-            <div class="track-title">{{ entry.track.title }}</div>
-            <div class="track-meta">{{ entry.track.artist }}<template v-if="entry.track.album"> · {{ entry.track.album }}</template></div>
+            <div class="track-title">{{ entry.track.title || t('stats.unknown_track') }}</div>
+            <div class="track-meta">{{ entry.track.artist }}<span v-if="displayAlbum(entry.track.album)" class="track-meta-album">{{ entry.track.artist ? ' · ' : '' }}{{ displayAlbum(entry.track.album) }}</span></div>
           </div>
+          <div class="track-album">{{ displayAlbum(entry.track.album) }}</div>
           <div class="track-time-ago">{{ formatRelativeTime(entry.playedAt) }}</div>
           <div class="track-duration">{{ formatDuration(entry.track.durationMs) }}</div>
           <button v-if="!selectionMode" class="track-more" @click.stop="openTrackMenu($event, entry.track)">
@@ -378,7 +397,7 @@ function handleTrackMenuClick(item: ContextMenuActionItem) {
 .search-empty {
   padding: 40px 0;
   text-align: center;
-  font-size: 14px;
+  font-size: var(--fs-14);
   color: var(--md-on-surface-variant);
 }
 
@@ -398,7 +417,7 @@ function handleTrackMenuClick(item: ContextMenuActionItem) {
 }
 
 .track-time-ago {
-  font-size: 11px;
+  font-size: var(--fs-11);
   color: var(--md-on-surface-variant);
   opacity: 0.5;
   flex-shrink: 0;
@@ -441,7 +460,7 @@ function handleTrackMenuClick(item: ContextMenuActionItem) {
   max-width: 400px;
 
   h3 { font-size: 18px; font-weight: 600; margin-bottom: 12px; }
-  p { font-size: 14px; color: var(--md-on-surface-variant); line-height: 1.5; }
+  p { font-size: var(--fs-14); color: var(--md-on-surface-variant); line-height: 1.5; }
 }
 
 .dialog-actions {
@@ -454,7 +473,7 @@ function handleTrackMenuClick(item: ContextMenuActionItem) {
 .dialog-btn {
   padding: 8px 20px;
   border-radius: var(--radius-full);
-  font-size: 14px;
+  font-size: var(--fs-14);
   font-weight: 500;
   transition: background var(--duration-short);
 

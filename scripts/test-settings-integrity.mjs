@@ -51,8 +51,15 @@ const settingsModule = load(await read('../src/stores/settings.ts'), {
   '@/utils/logger': { createLogger: () => ({ info() {}, warn() {}, error() {}, debug() {} }) },
   '@/modules/desktopLyrics/style': load(await read('../src/modules/desktopLyrics/style.ts')),
   '@/modules/shortcuts/bindings': load(await read('../src/modules/shortcuts/bindings.ts'), {
-    './platform': load(await read('../src/modules/shortcuts/platform.ts')),
+    './platform': load(await read('../src/modules/shortcuts/platform.ts'), {
+      '@/utils/platform': load(await read('../src/utils/platform.ts')),
+    }),
   }),
+  '@/modules/lyrics/lyricSourcePreference': load(await read('../src/modules/lyrics/lyricSourcePreference.ts')),
+  '@/modules/settings/uiScaleRange': load(await read('../src/modules/settings/uiScaleRange.ts')),
+  '@/modules/settings/textScale': load(await read('../src/modules/settings/textScale.ts')),
+  '@/utils/theme/cleanScheme': load(await read('../src/utils/theme/cleanScheme.ts')),
+  '@/modules/library/libraryTabOrder': load(await read('../src/modules/library/libraryTabOrder.ts')),
 })
 const { roundToStepPrecision } = load(await read('../src/utils/editableRange.ts'))
 
@@ -89,8 +96,17 @@ const between = (text, start, end) => {
   return text.slice(from, text.indexOf(end, from + start.length))
 }
 const rust = await read('../src-tauri/src/settings/store.rs')
-const settingsView = await read('../src/views/SettingsView.vue')
-const nowPlaying = await read('../src/components/NowPlaying.vue')
+// 设置页的选项表与分区面板已拆到 components/settings/，按整页源码一并检查
+const settingsView = (await Promise.all([
+  '../src/views/SettingsView.vue',
+  '../src/components/settings/usePlaybackSettings.ts',
+  '../src/components/settings/LyricsSettingsPanels.vue',
+  '../src/components/settings/SettingsSidebar.vue',
+  '../src/components/settings/SettingsDialogs.vue',
+].map(read))).join('\n')
+// 播放页的音质选项表与字号子视图已拆到 now-playing/ 目录
+const nowPlayingQualities = await read('../src/components/now-playing/audioQuality.ts')
+const nowPlayingFontSheet = await read('../src/components/now-playing/NowPlayingFontScaleView.vue')
 const rustStruct = between(rust, 'pub struct AppSettings', 'impl Default for AppSettings')
 const RUST_INTEGER_KEYS = [...rustStruct.matchAll(/pub (\w+): (?:i32|u32),/g)]
   .map(match => camel(match[1]))
@@ -139,6 +155,41 @@ await regression('library interaction preferences survive hydration, IPC save an
   } finally {
     pinia.disposePinia(reloadedInstance)
   }
+})
+
+await regression('library tab order keeps known tabs and survives hydration and IPC save', async store => {
+  store.applySnapshot({})
+  assert.deepEqual(store.libraryTabOrder, [])
+  store.applySnapshot({ libraryTabOrder: [' favorite ', 'my_music', 'bilibili', 'favorite', 3] })
+  assert.deepEqual(store.libraryTabOrder, ['favorite', 'bilibili'])
+  for (const malformed of ['favorite,local', { 0: 'favorite' }, null, 7]) {
+    store.applySnapshot({ libraryTabOrder: malformed, defaultScreen: 'library' })
+    assert.deepEqual(store.libraryTabOrder, [], JSON.stringify(malformed))
+    assert.equal(store.defaultScreen, 'library')
+  }
+  loadResult = { settings: { libraryTabOrder: ['downloads', 'favorite'] }, persisted: true }
+  await store.hydrate()
+  assert.deepEqual(store.libraryTabOrder, ['downloads', 'favorite'])
+  store.libraryTabOrder = ['netease', 'downloads']
+  await flushPersist()
+  assert.deepEqual(saved.at(-1).libraryTabOrder, ['netease', 'downloads'])
+  // 没有 Rust bridge 的浏览器开发模式只靠 localStorage 影子，刷新后顺序不能丢
+  assert.deepEqual(JSON.parse(storage.get('neri:library_tab_order')), ['netease', 'downloads'])
+  loadResult = { settings: {}, persisted: false }
+  const reloadedInstance = pinia.createPinia()
+  pinia.setActivePinia(reloadedInstance)
+  try {
+    const reloaded = settingsModule.useSettingsStore()
+    assert.deepEqual(reloaded.libraryTabOrder, ['netease', 'downloads'], 'the order is known before hydration')
+    await reloaded.hydrate()
+    assert.deepEqual(reloaded.libraryTabOrder, ['netease', 'downloads'])
+  } finally {
+    pinia.disposePinia(reloadedInstance)
+  }
+  // 排回默认顺序后存空数组，表示跟随默认
+  store.libraryTabOrder = ['local', 'favorite', 'downloads', 'netease', 'bilibili', 'youtube_music']
+  await flushPersist()
+  assert.deepEqual(saved.at(-1).libraryTabOrder, [])
 })
 
 await regression('translation scale defaults preserve the existing size and independent lyric settings', store => {
@@ -381,7 +432,7 @@ await regression('NetEase playback quality uses Android "higher" everywhere', st
     assert.equal(store.neteaseQuality, 'higher', JSON.stringify(value))
   }
   const settingsValues = [...between(settingsView, 'const neteaseQualityOptions', '])').matchAll(/value: '(\w+)'/g)].map(m => m[1])
-  const sheetValues = [...between(nowPlaying, 'const neteaseQualities', ']').matchAll(/key: '(\w+)'/g)].map(m => m[1])
+  const sheetValues = [...between(nowPlayingQualities, 'const neteaseQualities', ']').matchAll(/key: '(\w+)'/g)].map(m => m[1])
   assert.deepEqual(settingsValues, sheetValues)
 })
 
@@ -393,7 +444,7 @@ await regression('lyric font scale uses the Android 0.5-1.6 range in every edito
   assert.equal(settingsModule.LYRIC_FONT_SCALE_MIN, 0.5)
   assert.equal(settingsModule.LYRIC_FONT_SCALE_MAX, 1.6)
   assert.match(rust, /clamp_f32\(self\.lyric_font_scale, 0\.5, 1\.6, 1\.0\)/)
-  const fontSheet = between(nowPlaying, "moreSheetView === 'fontsize'", '</template>')
+  const fontSheet = between(nowPlayingFontSheet, '<template>', '</template>')
   assert.match(fontSheet, /:min="LYRIC_FONT_SCALE_MIN"/)
   assert.match(fontSheet, /:max="LYRIC_FONT_SCALE_MAX"/)
   assert.doesNotMatch(settingsView, /v-model\.number="lyricFontScale" min="0\.5" max="1\.5"/)
@@ -425,6 +476,28 @@ await regression('Rust-normalized values are adopted when nothing changed during
   assert.equal(store.ltServerUrl, 'https://example.test')
 })
 
+await regression('previous-restart preference defaults on and survives hydration and IPC save', async store => {
+  loadResult = { settings: { prevRestartsTrack: false }, persisted: true }
+  await store.hydrate()
+  assert.equal(store.prevRestartsTrack, false)
+  store.prevRestartsTrack = true
+  await flushPersist()
+  assert.equal(saved.at(-1).prevRestartsTrack, true)
+  store.applySnapshot({})
+  assert.equal(store.prevRestartsTrack, true, 'old snapshots keep restarting the current track')
+})
+
+await regression('the backend-owned cache directory wins over a stale frontend snapshot', async store => {
+  loadResult = { settings: { mediaCacheDir: 'D:\\NeriCache' }, persisted: true }
+  await store.hydrate()
+  assert.equal(store.mediaCacheDir, 'D:\\NeriCache')
+  // save_settings 总是沿用后端已保存的目录（只能经 set_media_cache_dir 修改）
+  saveResponse = settings => ({ ...settings, mediaCacheDir: 'D:\\NeriCache' })
+  store.mediaCacheDir = 'C:\\Elsewhere'
+  await flushPersist()
+  assert.equal(store.mediaCacheDir, 'D:\\NeriCache')
+})
+
 for (const [value, step, min, max, expected] of [
   [500.5, 100, 0, 10000, 501],
   [-12.5, 50, -5000, 5000, -12],
@@ -438,4 +511,24 @@ for (const [value, step, min, max, expected] of [
 cases++
 console.log('ok - typed values are rounded to the step precision and clamped')
 
+await regression('CC subtitle preferences normalize and survive hydration, persistence and config replacement', async store => {
+  assert.equal(store.biliCcSubtitleEnabled, true)
+  assert.equal(store.biliCcSubtitleAiFallback, true)
+  assert.equal(store.biliCcSubtitleOffset, 0)
+  loadResult = { settings: { biliCcSubtitleEnabled: false, biliCcSubtitleLanguage: ' ai-zh ', biliCcSubtitleAiFallback: false, biliCcSubtitleOffset: -75 }, persisted: true }
+  await store.hydrate()
+  assert.equal(store.biliCcSubtitleLanguage, 'ai-zh')
+  assert.equal(store.biliCcSubtitleOffset, -50)
+  store.biliCcSubtitleEnabled = true
+  await flushPersist()
+  const savedSettings = saved.at(-1)
+  assert.equal(savedSettings.biliCcSubtitleEnabled, true)
+  assert.equal(savedSettings.biliCcSubtitleAiFallback, false)
+  assert.equal(savedSettings.biliCcSubtitleLanguage, 'ai-zh')
+  store.applySnapshot(JSON.parse(JSON.stringify(savedSettings)))
+  assert.equal(store.snapshot().biliCcSubtitleOffset, -50)
+  store.applySnapshot({ biliCcSubtitleLanguage: 'invalid language', biliCcSubtitleOffset: Infinity })
+  assert.equal(store.biliCcSubtitleLanguage, '')
+  assert.equal(store.biliCcSubtitleOffset, 0)
+})
 console.log(`Settings integrity regressions: ${cases} passed`)
